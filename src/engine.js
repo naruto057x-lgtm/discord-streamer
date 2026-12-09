@@ -151,23 +151,6 @@ streamer.client.on("voiceStateUpdate", (oldState, newState) => {
     this.streamWatchdogTimer = setInterval(() => {
       if (!this.isRunning) return;
 
-      for (const streamer of this.streamers) {
-        if (streamer.isStreaming && !streamer.isStartingBroadcast && !streamer.reconnectTimer) {
-          const streamConn = streamer.streamer?.voiceConnection?.streamConnection;
-          const isStreamDead = !streamConn || (streamConn.ws && streamConn.ws.readyState > 1);
-          const isVoiceDead = !streamer.streamer?.voiceConnection || streamer.streamer?.voiceConnection?.status?.started === false;
-
-          if (isStreamDead || isVoiceDead) {
-            this.dashboard.addLog(`Stream watchdog: ${streamer.user.username} stream stalled! Recovering...`, "warn");
-            streamer.isStreaming = false;
-            if (streamer.streamCancelController) {
-              streamer.streamCancelController.abort();
-            }
-            this.scheduleStreamerReconnect(streamer, 2000);
-          }
-        }
-      }
-
       const activeStreamers = this.streamers.filter((s) => s.isStreaming && s.client.user);
       const watchingCount = this.viewerManager.getWatchingCount();
       if (activeStreamers.length > 0 && watchingCount < activeStreamers.length) {
@@ -254,6 +237,13 @@ streamer.client.on("voiceStateUpdate", (oldState, newState) => {
       try {
         streamer.streamer?.stopStream();
       } catch {}
+
+      if (streamer.client.guilds.cache.get(GUILD_ID)?.members?.me?.voice?.channelId) {
+        try {
+          streamer.streamer?.leaveVoice();
+          await new Promise((r) => setTimeout(r, 1500));
+        } catch {}
+      }
 
       streamer.streamer = new Streamer(streamer.client);
 
