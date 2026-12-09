@@ -4,6 +4,7 @@ import { ensureDummyMedia, injectFFmpegPath } from "./media.js";
 import { loadStats, saveStats, detectProfileStreamingBadge } from "./storage.js";
 import { TelemetryService } from "./telemetry.js";
 import { WatcherManager } from "./watcher.js";
+import { Streamer, prepareStream, playStream, Encoders } from "@dank074/discord-video-stream";
 
 export class StreamEngine {
   constructor(config, dashboard) {
@@ -261,8 +262,12 @@ streamer.client.on("voiceStateUpdate", (oldState, newState) => {
       const effectiveFps = Math.max(FPS || 10, 5);
       const effectiveBitrate = Math.max(BITRATE_KBPS || 150, 100);
 
-      const streamMedia = prepareStream(this.dummyVideoPath, {
-        videoCodec: "H264",
+      const encoder = typeof Encoders?.software === "function"
+        ? Encoders.software({ x264: { preset: "ultrafast" } })
+        : undefined;
+
+      const media = await prepareStream(this.dummyVideoPath, {
+        ...(encoder ? { encoder } : { videoCodec: "H264" }),
         bitrateVideo: effectiveBitrate,
         bitrateVideoMax: effectiveBitrate + 50,
         frameRate: effectiveFps,
@@ -271,6 +276,8 @@ streamer.client.on("voiceStateUpdate", (oldState, newState) => {
         includeAudio: true,
         customInputOptions: ["-stream_loop", "-1"],
       });
+
+      const streamOutput = media?.output || media;
 
       streamer.streamCancelController = new AbortController();
       streamer.isStreaming = true;
@@ -283,7 +290,7 @@ streamer.client.on("voiceStateUpdate", (oldState, newState) => {
       this.triggerViewerWatch();
 
       await playStream(
-        streamMedia.output,
+        streamOutput,
         streamer.streamer,
         {
           type: "go-live",
