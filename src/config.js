@@ -21,7 +21,6 @@ export async function loadConfig() {
   const uniqueStreamerTokens = [...new Set(streamerTokens)];
 
   const isConfigIncomplete =
-    !hasEnvFile ||
     uniqueStreamerTokens.length === 0 ||
     !VIEWER_TOKEN ||
     !GUILD_ID ||
