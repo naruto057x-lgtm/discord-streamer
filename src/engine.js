@@ -93,10 +93,11 @@ export class StreamEngine {
         await this.startStreamerBroadcast(streamer);
       });
 
-      streamer.client.on("voiceStateUpdate", (oldState, newState) => {
+streamer.client.on("voiceStateUpdate", (oldState, newState) => {
         if (!this.isRunning || newState.id !== streamer.user.id) return;
 
         if (!newState.channelId) {
+          if (streamer.isStartingBroadcast) return;
           this.dashboard.addLog(`Streamer ${streamer.user.username} disconnected! Rejoining in 5s...`, "warn");
           streamer.status = "Rejoining...";
           streamer.isStreaming = false;
@@ -252,14 +253,15 @@ export class StreamEngine {
 
       try {
         streamer.streamer?.stopStream();
-        streamer.streamer?.leaveVoice();
       } catch {}
+
+      streamer.streamer = new Streamer(streamer.client);
 
       streamer.status = "Joining channel...";
       this.syncDashboardStreamers();
 
       const joinTimeout = new Promise((_, reject) =>
-        setTimeout(() => reject(new Error("Voice join timed out after 20s")), 20000)
+        setTimeout(() => reject(new Error("Voice join timed out after 60s")), 60000)
       );
       await Promise.race([
         streamer.streamer.joinVoice(GUILD_ID, CHANNEL_ID),
