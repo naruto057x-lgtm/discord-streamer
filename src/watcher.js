@@ -5,9 +5,7 @@ import { Streamer } from "@dank074/discord-video-stream";
 let daveyModule = null;
 try {
   daveyModule = await import("@snazzah/davey");
-} catch {
-  // لو @snazzah/davey مش موجودة هيكمل بالبروتوكول الأساسي
-}
+} catch {}
 
 const VoiceOpCodes = {
   IDENTIFY: 0,
@@ -72,7 +70,6 @@ function performUdpDiscovery(ip, port, ssrc, timeoutMs = 3000) {
       const externalIp = msg.subarray(8, endIdx).toString("ascii");
       const externalPort = msg.readUInt16BE(72);
 
-      // إبقاء السوكيت مفتوح يستقبل/يصرف حزم الميديا بصمت عشان SFU ما يلاقيش بورت مقفول
       socket.removeAllListeners("message");
       socket.on("message", () => {});
       socket.on("error", () => {});
@@ -117,7 +114,7 @@ export class StreamWatchSession {
     this.heartbeatTimer = null;
     this.isReady = false;
     this.isClosed = false;
-    this.lastSeq = 0;
+    this.lastSeq = -1;
 
     this.daveSession = null;
     this.daveVersion = 0;
@@ -178,7 +175,7 @@ export class StreamWatchSession {
     }
   }
 
-initDaveSession(version) {
+  initDaveSession(version) {
     if (!daveyModule?.DAVESession || !version) return;
     try {
       this.daveVersion = version;
@@ -205,7 +202,6 @@ initDaveSession(version) {
       } else if (op === VoiceOpCodes.MLS_PROPOSALS) {
         const opType = buf[3];
         const res = this.daveSession.processProposals(opType, buf.subarray(4), recognized);
-        // حماية لو الدالة رجعت Buffer أو كائن فيه commit/welcome
         if (Buffer.isBuffer(res)) {
           this.sendBinary(VoiceOpCodes.MLS_COMMIT_WELCOME, res);
         } else if (res?.commit) {
@@ -350,7 +346,7 @@ initDaveSession(version) {
         });
       }
     } else if (op === VoiceOpCodes.DAVE_EXECUTE_TRANSITION) {
-      if (this.daveSession && d?.transition_id && typeof this.daveSession.executeTransition === "function") {
+      if (this.daveSession && d?.transition_id !== undefined && typeof this.daveSession.executeTransition === "function") {
         try {
           this.daveSession.executeTransition(d.transition_id);
         } catch {}
@@ -378,7 +374,7 @@ initDaveSession(version) {
         op: VoiceOpCodes.HEARTBEAT,
         d: {
           t: Date.now(),
-          seq_ack: this.lastSeq || 0,
+          seq_ack: this.lastSeq,
         },
       });
     }, interval * 0.9);
@@ -421,6 +417,8 @@ export class WatcherManager {
     this.streamer = new Streamer(client);
     this.activeSessions = new Map();
     this.pendingData = new Map();
+    this.lastWatchAttempt = new Map();
+    this.resettingStreams = new Set();
     this.sessionId = null;
     this.isRunning = false;
 
@@ -431,6 +429,16 @@ export class WatcherManager {
     const time = new Date().toLocaleTimeString();
     console.log(`[${time}] [VIEWER] ${msg}`);
     this.dashboard?.addLog(`[VIEWER] ${msg}`, "info");
+  }
+
+  sendGatewayPayload(payload) {
+    if (typeof this.client.ws?.broadcast === "function") {
+      this.client.ws.broadcast(payload);
+    } else if (this.client.ws?.shards && this.client.ws.shards.size > 0) {
+      this.client.ws.shards.first().send(payload);
+    } else if (typeof this.client.ws?.send === "function") {
+      this.client.ws.send(payload);
+    }
   }
 
   setupListeners() {
@@ -532,11 +540,12 @@ export class WatcherManager {
         this.updateDashboardStatus();
 
         if (this.isRunning) {
+          this.lastWatchAttempt.set(key, Date.now() - 10000);
           setTimeout(() => {
             if (this.isRunning && !this.activeSessions.has(key)) {
               this.watchStream(key);
             }
-          }, 3000);
+          }, 2000);
         }
       },
     });
@@ -544,6 +553,17 @@ export class WatcherManager {
     this.activeSessions.set(streamKey, session);
     session.start();
     this.updateDashboardStatus();
+  }
+
+  sendWatchOp20(streamKey) {
+    this.lastWatchAttempt.set(streamKey, Date.now());
+    this.log(`Sending Gateway Opcode 20 (STREAM_WATCH) for ${streamKey}...`);
+    this.sendGatewayPayload({
+      op: 20,
+      d: {
+        stream_key: streamKey,
+      },
+    });
   }
 
   watchStream(streamKey) {
@@ -557,26 +577,32 @@ export class WatcherManager {
       return;
     }
 
-    if (this.activeSessions.has(streamKey) && this.activeSessions.get(streamKey).isReady) {
+    if (this.activeSessions.has(streamKey) || this.resettingStreams.has(streamKey)) {
       return;
     }
 
-    this.log(`Sending Gateway Opcode 20 (STREAM_WATCH) for ${streamKey}...`);
+    const lastAttempt = this.lastWatchAttempt.get(streamKey) || 0;
+    const isOwnStream = this.client.user && streamKey.endsWith(`:${this.client.user.id}`);
 
-    const payload = {
-      op: 20,
-      d: {
-        stream_key: streamKey,
-      },
-    };
-
-    if (typeof this.client.ws.broadcast === "function") {
-      this.client.ws.broadcast(payload);
-    } else if (this.client.ws.shards && this.client.ws.shards.size > 0) {
-      this.client.ws.shards.first().send(payload);
-    } else if (typeof this.client.ws.send === "function") {
-      this.client.ws.send(payload);
+    // لو فيه محاولة سابقة فضلت من غير استجابة، نبعت op 19 نفصل المشاهدة الأول عشان op 20 الجديدة تشتغل
+    if (lastAttempt > 0 && Date.now() - lastAttempt >= 8000 && !isOwnStream) {
+      this.resettingStreams.add(streamKey);
+      this.log(`Resetting stale stream watch (op 19 -> op 20) for ${streamKey}...`);
+      this.sendGatewayPayload({
+        op: 19,
+        d: {
+          stream_key: streamKey,
+        },
+      });
+      setTimeout(() => {
+        this.resettingStreams.delete(streamKey);
+        if (!this.isRunning || this.activeSessions.has(streamKey)) return;
+        this.sendWatchOp20(streamKey);
+      }, 1000);
+      return;
     }
+
+    this.sendWatchOp20(streamKey);
   }
 
   stopSession(streamKey) {
@@ -586,6 +612,8 @@ export class WatcherManager {
       this.activeSessions.delete(streamKey);
     }
     this.pendingData.delete(streamKey);
+    this.lastWatchAttempt.delete(streamKey);
+    this.resettingStreams.delete(streamKey);
     this.updateDashboardStatus();
   }
 
@@ -609,8 +637,10 @@ export class WatcherManager {
     for (const [, session] of this.activeSessions.entries()) {
       session.stop();
     }
-this.activeSessions.clear();
+    this.activeSessions.clear();
     this.pendingData.clear();
+    this.lastWatchAttempt.clear();
+    this.resettingStreams.clear();
     try {
       this.streamer?.leaveVoice();
     } catch {}
