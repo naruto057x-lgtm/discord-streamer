@@ -3,9 +3,12 @@ import WebSocket from "ws";
 import { Streamer } from "@dank074/discord-video-stream";
 
 let daveyModule = null;
+let daveyLoadError = null;
 try {
   daveyModule = await import("@snazzah/davey");
-} catch {}
+} catch (err) {
+  daveyLoadError = err;
+}
 
 const VoiceOpCodes = {
   IDENTIFY: 0,
@@ -20,6 +23,7 @@ const VoiceOpCodes = {
   RESUMED: 9,
   CLIENTS_CONNECT: 11,
   CLIENT_DISCONNECT: 13,
+  MEDIA_SINK_WANTS: 15,
   DAVE_PREPARE_TRANSITION: 21,
   DAVE_EXECUTE_TRANSITION: 22,
   DAVE_TRANSITION_READY: 23,
@@ -32,6 +36,9 @@ const VoiceOpCodes = {
   MLS_WELCOME: 30,
   MLS_INVALID_COMMIT_WELCOME: 31,
 };
+
+const NON_RESUMABLE_CLOSE_CODES = new Set([4004, 4006, 4011, 4014, 4017, 4021, 4022]);
+const RESUMABLE_CLOSE_CODES = new Set([1000, 1001, 1005, 1006, 4009, 4015]);
 
 function performUdpDiscovery(ip, port, ssrc, timeoutMs = 3000) {
   return new Promise((resolve, reject) => {
@@ -102,7 +109,7 @@ export class StreamWatchSession {
     this.streamerId = streamerId ? String(streamerId) : null;
     this.endpoint = endpoint;
     this.token = token;
-    this.rtcServerId = rtcServerId;
+    this.rtcServerId = String(rtcServerId);
     this.userId = String(userId);
     this.sessionId = sessionId;
     this.onReady = onReady;
@@ -111,9 +118,22 @@ export class StreamWatchSession {
 
     this.ws = null;
     this.udpSocket = null;
+    this.remoteUdpIp = null;
+    this.remoteUdpPort = null;
+    this.udpKeepaliveTimer = null;
+    this.udpKeepaliveSeq = 1;
+
     this.heartbeatTimer = null;
+    this.handshakeTimer = null;
+    this.lastHeartbeatSentAt = 0;
+    this.lastHeartbeatAckAt = 0;
+    this.missedAcks = 0;
+
     this.isReady = false;
     this.isClosed = false;
+    this.isResuming = false;
+    this.resumeAttempts = 0;
+    this.maxResumeAttempts = 2;
     this.lastSeq = -1;
 
     this.daveSession = null;
@@ -126,18 +146,41 @@ export class StreamWatchSession {
 
   start() {
     if (this.isClosed) return;
+    this.isResuming = false;
+    this.resumeAttempts = 0;
+    this.openWebSocket(false);
+  }
+
+  openWebSocket(asResume) {
+    if (this.isClosed) return;
+
     try {
       const cleanEndpoint = this.endpoint.replace(":443", "");
       const wsUrl = `wss://${cleanEndpoint}/?v=8`;
-      this.logger(`Connecting Viewer RTC WebSocket to ${wsUrl}...`);
+      this.logger(`${asResume ? "Resuming" : "Connecting"} Viewer RTC WebSocket to ${wsUrl}...`);
 
-      this.ws = new WebSocket(wsUrl);
+      const ws = new WebSocket(wsUrl);
+      this.ws = ws;
+      this.isResuming = asResume;
 
-      this.ws.on("open", () => {
-        this.logger(`Viewer RTC WebSocket connected! Awaiting HELLO...`);
+      if (this.handshakeTimer) clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = setTimeout(() => {
+        if (this.isClosed || this.ws !== ws) return;
+        if (!this.isReady) {
+          this.logger(`Viewer RTC handshake timed out (15s) for ${this.streamKey}. Terminating socket.`);
+          try {
+            ws.terminate();
+          } catch {}
+        }
+      }, 15000);
+
+      ws.on("open", () => {
+        if (this.ws !== ws) return;
+        this.logger(`Viewer RTC WebSocket connected (${asResume ? "resume" : "fresh"})! Awaiting HELLO...`);
       });
 
-      this.ws.on("message", (raw, isBinary) => {
+      ws.on("message", (raw, isBinary) => {
+        if (this.ws !== ws || this.isClosed) return;
         try {
           const buf = Buffer.isBuffer(raw) ? raw : Buffer.from(raw);
           const treatAsBinary = isBinary === true || (buf.length > 0 && buf[0] !== 0x7b);
@@ -156,26 +199,90 @@ export class StreamWatchSession {
             this.lastSeq = packet.seq;
           }
           this.handlePacket(packet);
-        } catch {}
+        } catch (err) {
+          this.logger(`Viewer RTC message parse warning: ${err.message}`);
+        }
       });
 
-      this.ws.on("error", (err) => {
+      ws.on("error", (err) => {
+        if (this.ws !== ws) return;
         this.logger(`Viewer RTC WebSocket error: ${err.message}`);
       });
 
-      this.ws.on("close", (code, reason) => {
-        this.logger(`Viewer RTC WebSocket closed (code: ${code}, reason: ${reason?.toString() || "none"})`);
-        this.cleanup();
-        if (this.onClose) this.onClose(this.streamKey);
+      ws.on("close", (code, reason) => {
+        if (this.ws !== ws) return;
+        const reasonText = reason?.toString() || "none";
+        this.logger(`Viewer RTC WebSocket closed (code: ${code}, reason: ${reasonText})`);
+
+        this.clearWsTimers();
+
+        if (this.isClosed) {
+          this.cleanupMedia();
+          return;
+        }
+
+        const canTryResume =
+          !NON_RESUMABLE_CLOSE_CODES.has(code) &&
+          RESUMABLE_CLOSE_CODES.has(code) &&
+          this.udpSocket !== null &&
+          this.lastSeq >= 0 &&
+          this.resumeAttempts < this.maxResumeAttempts;
+
+        if (canTryResume) {
+          this.resumeAttempts += 1;
+          this.isReady = false;
+          this.logger(
+            `Attempting Voice Gateway op 7 Resume (${this.resumeAttempts}/${this.maxResumeAttempts}, seq_ack: ${this.lastSeq})...`
+          );
+          setTimeout(() => {
+            if (!this.isClosed) {
+              this.openWebSocket(true);
+            }
+          }, 1000);
+          return;
+        }
+
+        this.cleanupMedia();
+        this.isClosed = true;
+        if (this.onClose) {
+          this.onClose(this.streamKey, code);
+        }
       });
     } catch (err) {
       this.logger(`Viewer RTC initialization failed: ${err.message}`);
-      this.cleanup();
-      if (this.onClose) this.onClose(this.streamKey);
+      this.clearWsTimers();
+      this.cleanupMedia();
+      if (!this.isClosed) {
+        this.isClosed = true;
+        if (this.onClose) this.onClose(this.streamKey, 0);
+      }
     }
   }
 
-  initDaveSession(version) {
+  sendMediaSinkWants() {
+    this.send({
+      op: VoiceOpCodes.MEDIA_SINK_WANTS,
+      d: { any: 100 },
+    });
+  }
+
+  startUdpKeepalive() {
+    if (this.udpKeepaliveTimer) clearInterval(this.udpKeepaliveTimer);
+    if (!this.udpSocket || !this.remoteUdpIp || !this.remoteUdpPort) return;
+
+    this.udpKeepaliveTimer = setInterval(() => {
+      if (this.isClosed || !this.udpSocket || !this.remoteUdpIp || !this.remoteUdpPort) return;
+      try {
+        const ping = Buffer.alloc(8);
+        ping.writeUInt32BE(0x1337cafe, 0);
+        ping.writeUInt32BE(this.udpKeepaliveSeq >>> 0, 4);
+        this.udpKeepaliveSeq += 1;
+        this.udpSocket.send(ping, this.remoteUdpPort, this.remoteUdpIp);
+      } catch {}
+    }, 15000);
+  }
+
+  initDaveSession(version, allowReinit = false) {
     if (!daveyModule?.DAVESession || !version) return;
     try {
       this.daveVersion = version;
@@ -183,13 +290,38 @@ export class StreamWatchSession {
       if (this.rtcServerId && /^\d+$/.test(String(this.rtcServerId))) {
         groupId = (BigInt(this.rtcServerId) - 1n).toString();
       }
-      this.daveSession = new daveyModule.DAVESession(version, this.userId, groupId);
+
+      if (allowReinit && this.daveSession && typeof this.daveSession.reinit === "function") {
+        this.daveSession.reinit(version, this.userId, groupId);
+      } else {
+        this.daveSession = new daveyModule.DAVESession(version, this.userId, groupId);
+      }
+
       const keyPkg = this.daveSession.getSerializedKeyPackage();
       this.sendBinary(VoiceOpCodes.MLS_KEY_PACKAGE, keyPkg);
       this.logger(`Viewer DAVE v${version} initialized (groupId: ${groupId}) & MLS key package sent.`);
     } catch (err) {
       this.logger(`Viewer DAVE init error: ${err.message}`);
     }
+  }
+
+  applyDaveTransition(transitionId, protocolVersion) {
+    if (!this.daveSession) return;
+    if (typeof this.daveSession.prepareTransition === "function") {
+      this.daveSession.prepareTransition(transitionId, protocolVersion);
+    }
+    if (transitionId === 0) {
+      if (typeof this.daveSession.executeTransition === "function") {
+        try {
+          this.daveSession.executeTransition(0);
+        } catch {}
+      }
+      return;
+    }
+    this.send({
+      op: VoiceOpCodes.DAVE_TRANSITION_READY,
+      d: { transition_id: transitionId },
+    });
   }
 
   handleBinaryPacket(op, buf) {
@@ -211,23 +343,14 @@ export class StreamWatchSession {
       } else if (op === VoiceOpCodes.MLS_ANNOUNCE_COMMIT_TRANSITION) {
         const transitionId = buf.readUInt16BE(3);
         const handled = this.daveSession.processCommit(buf.subarray(5));
-        if (handled && typeof this.daveSession.prepareTransition === "function") {
-          this.daveSession.prepareTransition(transitionId, this.daveSession.protocolVersion);
+        if (handled === false) {
+          return;
         }
-        this.send({
-          op: VoiceOpCodes.DAVE_TRANSITION_READY,
-          d: { transition_id: transitionId },
-        });
+        this.applyDaveTransition(transitionId, this.daveSession.protocolVersion ?? this.daveVersion);
       } else if (op === VoiceOpCodes.MLS_WELCOME) {
         const transitionId = buf.readUInt16BE(3);
         this.daveSession.processWelcome(buf.subarray(5), recognized);
-        if (typeof this.daveSession.prepareTransition === "function") {
-          this.daveSession.prepareTransition(transitionId, this.daveSession.protocolVersion);
-        }
-        this.send({
-          op: VoiceOpCodes.DAVE_TRANSITION_READY,
-          d: { transition_id: transitionId },
-        });
+        this.applyDaveTransition(transitionId, this.daveSession.protocolVersion ?? this.daveVersion);
       }
     } catch (err) {
       this.logger(`Viewer DAVE MLS frame error (op ${op}): ${err.message}`);
@@ -237,7 +360,7 @@ export class StreamWatchSession {
           op: VoiceOpCodes.MLS_INVALID_COMMIT_WELCOME,
           d: { transition_id: transitionId },
         });
-        this.initDaveSession(this.daveVersion || 1);
+        this.initDaveSession(this.daveVersion || 1, true);
       }
     }
   }
@@ -246,10 +369,25 @@ export class StreamWatchSession {
     const { op, d } = packet;
 
     if (op === VoiceOpCodes.HELLO) {
-      const interval = d.heartbeat_interval || 13750;
-      const maxDave = daveyModule?.DAVE_PROTOCOL_VERSION ?? 1;
-      this.logger(`Viewer RTC HELLO received (heartbeat: ${interval}ms). Sending IDENTIFY (max_dave: ${maxDave})...`);
+      const interval = d?.heartbeat_interval || 13750;
       this.startHeartbeat(interval);
+
+      if (this.isResuming) {
+        this.logger(`Viewer RTC HELLO received during Resume. Sending op 7 RESUME (seq_ack: ${this.lastSeq})...`);
+        this.send({
+          op: VoiceOpCodes.RESUME,
+          d: {
+            server_id: this.rtcServerId,
+            session_id: this.sessionId,
+            token: this.token,
+            seq_ack: this.lastSeq,
+          },
+        });
+        return;
+      }
+
+      const maxDave = daveyModule?.DAVE_PROTOCOL_VERSION ?? (daveyModule ? 1 : 0);
+      this.logger(`Viewer RTC HELLO received (heartbeat: ${interval}ms). Sending IDENTIFY (max_dave: ${maxDave})...`);
 
       this.send({
         op: VoiceOpCodes.IDENTIFY,
@@ -269,6 +407,21 @@ export class StreamWatchSession {
           max_dave_protocol_version: maxDave,
         },
       });
+    } else if (op === VoiceOpCodes.RESUMED) {
+      this.isResuming = false;
+      this.resumeAttempts = 0;
+      this.isReady = true;
+      if (this.handshakeTimer) {
+        clearTimeout(this.handshakeTimer);
+        this.handshakeTimer = null;
+      }
+      this.sendMediaSinkWants();
+      this.startUdpKeepalive();
+      this.logger(`Viewer RTC RESUMED seamlessly for ${this.streamKey}!`);
+      if (this.onReady) this.onReady(this.streamKey);
+    } else if (op === VoiceOpCodes.HEARTBEAT_ACK) {
+      this.lastHeartbeatAckAt = Date.now();
+      this.missedAcks = 0;
     } else if (op === VoiceOpCodes.READY) {
       const preferredModes = ["aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize"];
       const chosenMode =
@@ -280,6 +433,8 @@ export class StreamWatchSession {
       let externalPort = 1234;
 
       if (d.ip && d.port && d.ssrc !== undefined) {
+        this.remoteUdpIp = d.ip;
+        this.remoteUdpPort = d.port;
         try {
           const disc = await performUdpDiscovery(d.ip, d.port, d.ssrc);
           if (this.isClosed) {
@@ -317,11 +472,21 @@ export class StreamWatchSession {
       });
     } else if (op === VoiceOpCodes.SESSION_DESCRIPTION) {
       this.isReady = true;
+      this.resumeAttempts = 0;
+      if (this.handshakeTimer) {
+        clearTimeout(this.handshakeTimer);
+        this.handshakeTimer = null;
+      }
+
+      this.sendMediaSinkWants();
+      this.startUdpKeepalive();
+
       const daveVer = d?.dave_protocol_version || 0;
       if (daveVer > 0) {
-        this.initDaveSession(daveVer);
+        this.initDaveSession(daveVer, false);
       }
-      this.logger(`Viewer RTC SESSION_DESCRIPTION confirmed (DAVE v${daveVer})! Watching: ${this.streamKey}`);
+
+      this.logger(`Viewer RTC SESSION_DESCRIPTION confirmed (DAVE v${daveVer}) + Media Sink Wants! Watching: ${this.streamKey}`);
       if (this.onReady) this.onReady(this.streamKey);
     } else if (op === VoiceOpCodes.CLIENTS_CONNECT && Array.isArray(d?.user_ids)) {
       for (const uid of d.user_ids) {
@@ -331,15 +496,21 @@ export class StreamWatchSession {
       this.recognizedUserIds.delete(String(d.user_id));
     } else if (op === VoiceOpCodes.DAVE_PREPARE_EPOCH) {
       if (d?.epoch === 1 && d?.protocol_version > 0) {
-        this.initDaveSession(d.protocol_version);
+        this.initDaveSession(d.protocol_version, true);
       }
     } else if (op === VoiceOpCodes.DAVE_PREPARE_TRANSITION) {
-      if (this.daveSession && d?.transition_id !== undefined && typeof this.daveSession.prepareTransition === "function") {
+      const targetVer = d?.protocol_version ?? this.daveVersion;
+      if (this.daveSession && d?.transition_id !== undefined) {
         try {
-          this.daveSession.prepareTransition(d.transition_id, d.protocol_version ?? this.daveVersion);
+          if (targetVer === 0 && typeof this.daveSession.setPassthroughMode === "function") {
+            this.daveSession.setPassthroughMode(true, 10);
+          }
+          if (typeof this.daveSession.prepareTransition === "function") {
+            this.daveSession.prepareTransition(d.transition_id, targetVer);
+          }
         } catch {}
       }
-      if (d?.transition_id !== undefined) {
+      if (d?.transition_id !== undefined && d.transition_id !== 0) {
         this.send({
           op: VoiceOpCodes.DAVE_TRANSITION_READY,
           d: { transition_id: d.transition_id },
@@ -369,7 +540,26 @@ export class StreamWatchSession {
 
   startHeartbeat(interval) {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
+    const period = Math.max(3000, Math.floor(interval * 0.9));
+    this.lastHeartbeatSentAt = 0;
+    this.lastHeartbeatAckAt = Date.now();
+    this.missedAcks = 0;
+
     this.heartbeatTimer = setInterval(() => {
+      if (this.isClosed || !this.ws || this.ws.readyState !== WebSocket.OPEN) return;
+
+      if (this.lastHeartbeatSentAt > this.lastHeartbeatAckAt) {
+        this.missedAcks += 1;
+        if (this.missedAcks >= 2) {
+          this.logger(`Viewer RTC missed ${this.missedAcks} HEARTBEAT_ACKs. Terminating stale socket...`);
+          try {
+            this.ws.terminate();
+          } catch {}
+          return;
+        }
+      }
+
+      this.lastHeartbeatSentAt = Date.now();
       this.send({
         op: VoiceOpCodes.HEARTBEAT,
         d: {
@@ -377,15 +567,26 @@ export class StreamWatchSession {
           seq_ack: this.lastSeq,
         },
       });
-    }, interval * 0.9);
+    }, period);
   }
 
-  cleanup() {
-    this.isReady = false;
-    this.daveSession = null;
+  clearWsTimers() {
     if (this.heartbeatTimer) {
       clearInterval(this.heartbeatTimer);
       this.heartbeatTimer = null;
+    }
+    if (this.handshakeTimer) {
+      clearTimeout(this.handshakeTimer);
+      this.handshakeTimer = null;
+    }
+  }
+
+  cleanupMedia() {
+    this.isReady = false;
+    this.daveSession = null;
+    if (this.udpKeepaliveTimer) {
+      clearInterval(this.udpKeepaliveTimer);
+      this.udpKeepaliveTimer = null;
     }
     if (this.udpSocket) {
       try {
@@ -393,14 +594,17 @@ export class StreamWatchSession {
       } catch {}
       this.udpSocket = null;
     }
+    this.remoteUdpIp = null;
+    this.remoteUdpPort = null;
   }
 
   stop() {
     this.isClosed = true;
-    this.cleanup();
+    this.clearWsTimers();
+    this.cleanupMedia();
     if (this.ws) {
       try {
-        this.ws.close();
+        this.ws.close(1000, "Stopped");
       } catch {}
       this.ws = null;
     }
@@ -418,9 +622,16 @@ export class WatcherManager {
     this.activeSessions = new Map();
     this.pendingData = new Map();
     this.lastWatchAttempt = new Map();
+    this.failureCounts = new Map();
+    this.retryTimers = new Map();
     this.resettingStreams = new Set();
     this.sessionId = null;
     this.isRunning = false;
+    this.isJoiningVoice = false;
+
+    if (daveyLoadError) {
+      this.log(`WARNING: @snazzah/davey failed to load (${daveyLoadError.message}). DAVE E2EE will fail!`);
+    }
 
     this.setupListeners();
   }
@@ -461,6 +672,14 @@ export class WatcherManager {
         const { stream_key, endpoint, token, rtc_server_id } = packet.d || {};
         if (!stream_key) return;
         this.log(`Received Discord STREAM_SERVER_UPDATE for ${stream_key} (endpoint: ${endpoint})`);
+
+        const existingSession = this.activeSessions.get(stream_key);
+        if (existingSession && (existingSession.endpoint !== endpoint || existingSession.token !== token)) {
+          this.log(`Stream server rotated for ${stream_key}. Switching to new RTC endpoint...`);
+          existingSession.stop();
+          this.activeSessions.delete(stream_key);
+        }
+
         const entry = this.pendingData.get(stream_key) || {};
         entry.endpoint = endpoint;
         entry.token = token;
@@ -479,6 +698,7 @@ export class WatcherManager {
 
   async start() {
     this.isRunning = true;
+    this.isJoiningVoice = true;
     try {
       this.dashboard?.setViewerStatus("Joining channel...");
       try {
@@ -492,6 +712,8 @@ export class WatcherManager {
       this.dashboard?.setViewerStatus("Voice error");
       this.log(`Viewer voice join error: ${err.message}`);
       throw err;
+    } finally {
+      this.isJoiningVoice = false;
     }
   }
 
@@ -531,22 +753,38 @@ export class WatcherManager {
       sessionId,
       logger: (msg) => this.log(msg),
       onReady: (key) => {
-        this.log(`Actively WATCHING stream of ${key}! (UDP + DAVE verified)`);
+        this.failureCounts.set(key, 0);
+        this.log(`Actively WATCHING stream of ${key}! (UDP + DAVE + Sink Wants verified)`);
         this.updateDashboardStatus();
       },
-      onClose: (key) => {
+      onClose: (key, closeCode) => {
         this.activeSessions.delete(key);
         this.pendingData.delete(key);
         this.updateDashboardStatus();
 
-        if (this.isRunning) {
-          this.lastWatchAttempt.set(key, Date.now() - 10000);
-          setTimeout(() => {
-            if (this.isRunning && !this.activeSessions.has(key)) {
-              this.watchStream(key);
-            }
-          }, 2000);
+        if (!this.isRunning) return;
+
+        if (closeCode === 4014 || closeCode === 4017) {
+          this.log(`Non-recoverable close (${closeCode}) on ${key}. Not looping watch immediately.`);
+          return;
         }
+
+        const failures = (this.failureCounts.get(key) || 0) + 1;
+        this.failureCounts.set(key, failures);
+        const backoffMs =
+          closeCode === 4021
+            ? 30000
+            : Math.min(30000, 2000 * Math.pow(2, Math.min(failures - 1, 4)));
+
+        this.lastWatchAttempt.set(key, Date.now() - 10000);
+        if (this.retryTimers.has(key)) clearTimeout(this.retryTimers.get(key));
+        const timer = setTimeout(() => {
+          this.retryTimers.delete(key);
+          if (this.isRunning && !this.activeSessions.has(key)) {
+            this.watchStream(key);
+          }
+        }, backoffMs);
+        this.retryTimers.set(key, timer);
       },
     });
 
@@ -567,7 +805,7 @@ export class WatcherManager {
   }
 
   watchStream(streamKey) {
-    if (!this.isRunning) return;
+    if (!this.isRunning || this.isJoiningVoice) return;
 
     const currentVoiceChannelId = this.client.guilds.cache.get(this.guildId)?.members?.me?.voice?.channelId;
     const inVoice = Boolean(currentVoiceChannelId === this.channelId || this.streamer.voiceConnection);
@@ -584,7 +822,6 @@ export class WatcherManager {
     const lastAttempt = this.lastWatchAttempt.get(streamKey) || 0;
     const isOwnStream = this.client.user && streamKey.endsWith(`:${this.client.user.id}`);
 
-    // لو فيه محاولة سابقة فضلت من غير استجابة، نبعت op 19 نفصل المشاهدة الأول عشان op 20 الجديدة تشتغل
     if (lastAttempt > 0 && Date.now() - lastAttempt >= 8000 && !isOwnStream) {
       this.resettingStreams.add(streamKey);
       this.log(`Resetting stale stream watch (op 19 -> op 20) for ${streamKey}...`);
@@ -606,6 +843,10 @@ export class WatcherManager {
   }
 
   stopSession(streamKey) {
+    if (this.retryTimers.has(streamKey)) {
+      clearTimeout(this.retryTimers.get(streamKey));
+      this.retryTimers.delete(streamKey);
+    }
     const session = this.activeSessions.get(streamKey);
     if (session) {
       session.stop();
@@ -613,6 +854,7 @@ export class WatcherManager {
     }
     this.pendingData.delete(streamKey);
     this.lastWatchAttempt.delete(streamKey);
+    this.failureCounts.delete(streamKey);
     this.resettingStreams.delete(streamKey);
     this.updateDashboardStatus();
   }
@@ -634,12 +876,17 @@ export class WatcherManager {
 
   stop() {
     this.isRunning = false;
-    for (const [, session] of this.activeSessions.entries()) {
+    for (const timer of this.retryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.retryTimers.clear();
+    for (const session of this.activeSessions.values()) {
       session.stop();
     }
     this.activeSessions.clear();
     this.pendingData.clear();
     this.lastWatchAttempt.clear();
+    this.failureCounts.clear();
     this.resettingStreams.clear();
     try {
       this.streamer?.leaveVoice();
