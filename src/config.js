@@ -5,6 +5,21 @@ import { runSetupWizard } from "./wizard.js";
 
 dotenv.config();
 
+function clampInt(rawValue, fallback, min, max) {
+  const parsed = Number.parseInt(String(rawValue ?? ""), 10);
+  if (Number.isNaN(parsed)) return fallback;
+  return Math.min(max, Math.max(min, parsed));
+}
+
+function isHeadlessEnvironment() {
+  return (
+    !process.stdout.isTTY ||
+    Boolean(process.env.RAILWAY_ENVIRONMENT) ||
+    Boolean(process.env.RAILWAY_PROJECT_ID) ||
+    process.env.PLAIN_LOGS === "true"
+  );
+}
+
 export async function loadConfig() {
   const { STREAMER_TOKENS, VIEWER_TOKEN, GUILD_ID, CHANNEL_ID, FPS, BITRATE_KBPS } = process.env;
 
@@ -15,28 +30,46 @@ export async function loadConfig() {
 
   const uniqueStreamerTokens = [...new Set(streamerTokens)];
 
-  const isConfigIncomplete =
-    uniqueStreamerTokens.length === 0 ||
-    !VIEWER_TOKEN ||
-    !GUILD_ID ||
-    !CHANNEL_ID ||
-    VIEWER_TOKEN.trim() === "" ||
-    GUILD_ID.trim() === "" ||
-    CHANNEL_ID.trim() === "";
+  const trimmedViewerToken = (VIEWER_TOKEN || "").trim();
+  const trimmedGuildId = (GUILD_ID || "").trim();
+  const trimmedChannelId = (CHANNEL_ID || "").trim();
 
-  if (isConfigIncomplete) {
+  const missingVars = [];
+  if (uniqueStreamerTokens.length === 0) missingVars.push("STREAMER_TOKENS");
+  if (!trimmedViewerToken) missingVars.push("VIEWER_TOKEN");
+  if (!trimmedGuildId) missingVars.push("GUILD_ID");
+  if (!trimmedChannelId) missingVars.push("CHANNEL_ID");
+
+  if (missingVars.length > 0) {
+    if (isHeadlessEnvironment()) {
+      console.error(
+        chalk.red(
+          `[CONFIG ERROR] Missing required environment variable(s) in headless mode: ${missingVars.join(", ")}.`
+        )
+      );
+      process.exit(1);
+    }
     return await runSetupWizard();
   }
 
-  const trimmedViewerToken = VIEWER_TOKEN.trim();
+  if (!/^\d{17,20}$/.test(trimmedGuildId) || !/^\d{17,20}$/.test(trimmedChannelId)) {
+    console.error(chalk.red("[CONFIG ERROR] GUILD_ID and CHANNEL_ID must be valid 17-20 digit Discord IDs."));
+    process.exit(1);
+  }
+
   if (uniqueStreamerTokens.includes(trimmedViewerToken)) {
     console.error(chalk.red("Viewer token cannot be the same as a Streamer token. Use a separate alt account."));
     process.exit(1);
   }
 
+  const parsedFps = clampInt(FPS, 10, 5, 60);
+  const parsedBitrate = clampInt(BITRATE_KBPS, 150, 100, 4000);
+
   const spinner = ora("Loading environment configuration...").start();
   spinner.succeed(
-    chalk.green(`Loaded ${uniqueStreamerTokens.length} streamer token(s) + 1 viewer token (authenticating via impit client).`)
+    chalk.green(
+      `Loaded ${uniqueStreamerTokens.length} streamer token(s) + 1 viewer token (${parsedFps} FPS / ${parsedBitrate} kbps).`
+    )
   );
 
   return {
@@ -54,9 +87,9 @@ export async function loadConfig() {
       id: null,
       username: "Viewer",
     },
-    GUILD_ID: GUILD_ID.trim(),
-    CHANNEL_ID: CHANNEL_ID.trim(),
-    FPS: parseInt(FPS || "10", 10),
-    BITRATE_KBPS: parseInt(BITRATE_KBPS || "150", 10),
+    GUILD_ID: trimmedGuildId,
+    CHANNEL_ID: trimmedChannelId,
+    FPS: parsedFps,
+    BITRATE_KBPS: parsedBitrate,
   };
 }
