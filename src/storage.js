@@ -43,20 +43,9 @@ export function saveStats(statsData) {
   } catch {}
 }
 
-export async function detectProfileStreamingBadge(userId, token) {
+export function parseStreamingBadgeFromProfile(data) {
   try {
-    const res = await fetch(`https://discord.com/api/v9/users/${userId}/profile?with_mutual_guilds=false`, {
-      headers: {
-        Authorization: token.trim(),
-        "Content-Type": "application/json",
-      },
-      signal: AbortSignal.timeout(10000),
-    });
-
-    if (!res.ok) return null;
-
-    const data = await res.json();
-    const badges = data.badges || [];
+    const badges = data?.badges || [];
 
     for (const badge of badges) {
       const id = (badge.id || "").toLowerCase();
