@@ -1,9 +1,8 @@
 import fs from "fs";
 import path from "path";
-import { execSync, spawnSync } from "child_process";
+import { spawnSync } from "child_process";
 
 export function injectFFmpegPath() {
-  // استخدام ffmpeg النظام المثبت في دبيان
   if (fs.existsSync("/usr/bin/ffmpeg")) {
     process.env.PATH = `/usr/bin:${process.env.PATH || ""}`;
   }
@@ -19,7 +18,6 @@ export async function ensureDummyMedia() {
 
   const outputPath = path.join(assetsDir, "dummy_stream.mp4");
 
-  // لو الملف موجود وفيه صوت وصورة سليمين لا نعيد إنشاؤه
   if (fs.existsSync(outputPath)) {
     const stat = fs.statSync(outputPath);
     if (stat.size > 10000) {
@@ -29,7 +27,6 @@ export async function ensureDummyMedia() {
 
   console.log("[MEDIA] Generating synthetic stream dummy video with silent audio...");
 
-  // توليد فيديو 480x270 خفيف جداً 10fps مع تراك صوت صامت لتفادي كراش ffmpeg
   const ffmpegArgs = [
     "-y",
     "-f", "lavfi",
