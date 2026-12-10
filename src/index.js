@@ -1,16 +1,31 @@
 import chalk from "chalk";
 import { loadConfig } from "./config.js";
 import { Dashboard } from "./dashboard.js";
-import { StreamEngine } from "./engine.js";
 
 async function main() {
   try {
     const config = await loadConfig();
 
-    console.clear();
+    if (!process.env.DEBUG) {
+      process.env.DEBUG = "*";
+    }
+    if (!process.env.DEBUG_LEVEL) {
+      process.env.DEBUG_LEVEL = process.env.VERBOSE_DEBUG === "true" ? "DEBUG" : "INFO";
+    }
+    process.env.DEBUG_COLORS = process.stdout.isTTY ? "true" : "false";
+
+    const { StreamEngine } = await import("./engine.js");
+
+    if (process.stdout.isTTY && process.env.PLAIN_LOGS !== "true") {
+      console.clear();
+    }
 
     const dashboard = new Dashboard(config);
     dashboard.render();
+    dashboard.addLog(
+      `Debug logging enabled (DEBUG=${process.env.DEBUG}, DEBUG_LEVEL=${process.env.DEBUG_LEVEL})`,
+      "info"
+    );
 
     let engine = null;
     const tickInterval = setInterval(() => {
@@ -42,5 +57,13 @@ async function main() {
     process.exit(1);
   }
 }
+
+process.on("unhandledRejection", (reason) => {
+  console.error("[UNHANDLED REJECTION]", reason);
+});
+
+process.on("uncaughtException", (err) => {
+  console.error("[UNCAUGHT EXCEPTION]", err);
+});
 
 main();
