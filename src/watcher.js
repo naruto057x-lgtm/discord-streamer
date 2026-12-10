@@ -12,6 +12,10 @@ const VoiceOpCodes = {
   RESUME: 7,
   HELLO: 8,
   RESUMED: 9,
+  DAVE_PREPARE_TRANSITION: 21,
+  DAVE_EXECUTE_TRANSITION: 22,
+  DAVE_TRANSITION_READY: 23,
+  DAVE_PREPARE_EPOCH: 24,
 };
 
 export class StreamWatchSession {
@@ -47,7 +51,9 @@ export class StreamWatchSession {
 
       this.ws.on("message", (raw) => {
         try {
-          const packet = JSON.parse(raw.toString("utf-8"));
+          const str = raw.toString("utf-8");
+          if (!str.startsWith("{")) return; // تجاهل الرسائل الثنائية الخاصة بـ MLS
+          const packet = JSON.parse(str);
           this.handlePacket(packet);
         } catch {}
       });
@@ -72,10 +78,11 @@ export class StreamWatchSession {
     const { op, d } = packet;
 
     if (op === VoiceOpCodes.HELLO) {
-      const interval = d.heartbeat_interval || 30000;
-      this.logger(`Viewer RTC HELLO received (heartbeat: ${interval}ms). Sending IDENTIFY...`);
+      const interval = d.heartbeat_interval || 13750;
+      this.logger(`Viewer RTC HELLO received (heartbeat: ${interval}ms). Sending IDENTIFY with DAVE E2EE protocol...`);
       this.startHeartbeat(interval);
 
+      // هنا تم إضافة max_dave_protocol_version: 1 لحل مشكلة 4017 نهائياً
       this.send({
         op: VoiceOpCodes.IDENTIFY,
         d: {
@@ -91,12 +98,23 @@ export class StreamWatchSession {
               quality: 100,
             },
           ],
+          max_dave_protocol_version: 1,
         },
       });
     } else if (op === VoiceOpCodes.READY) {
       this.isReady = true;
       this.logger(`Viewer RTC READY received! Active subscription verified by Discord! Watching: ${this.streamKey}`);
       if (this.onReady) this.onReady(this.streamKey);
+    } else if (op === VoiceOpCodes.DAVE_PREPARE_TRANSITION || op === VoiceOpCodes.DAVE_PREPARE_EPOCH) {
+      // الرد على تغييرات مفاتيح التشفير للحفاظ على استمرارية الاتصال
+      if (d?.transition_id !== undefined) {
+        this.send({
+          op: VoiceOpCodes.DAVE_TRANSITION_READY,
+          d: {
+            transition_id: d.transition_id,
+          },
+        });
+      }
     }
   }
 
