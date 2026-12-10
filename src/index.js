@@ -6,33 +6,38 @@ async function main() {
   try {
     const config = await loadConfig();
 
-    if (!process.env.DEBUG) {
-      process.env.DEBUG = "*";
-    }
-    if (!process.env.DEBUG_LEVEL) {
-      process.env.DEBUG_LEVEL = process.env.VERBOSE_DEBUG === "true" ? "DEBUG" : "INFO";
-    }
-    process.env.DEBUG_COLORS = process.stdout.isTTY ? "true" : "false";
+    // تشغيل وضع اللوجز الخطية النظيفة للاستضافة السحابية
+    process.env.PLAIN_LOGS = "true";
 
     const { StreamEngine } = await import("./engine.js");
 
-    if (process.stdout.isTTY && process.env.PLAIN_LOGS !== "true") {
-      console.clear();
-    }
+    console.log(chalk.cyan("=================================================="));
+    console.log(chalk.cyan("🚀 Discord Streamer Service Starting on Railway"));
+    console.log(chalk.cyan(`Target Guild: ${config.GUILD_ID} | Channel: ${config.CHANNEL_ID}`));
+    console.log(chalk.cyan("=================================================="));
 
     const dashboard = new Dashboard(config);
-    dashboard.render();
-    dashboard.addLog(
-      `Debug logging enabled (DEBUG=${process.env.DEBUG}, DEBUG_LEVEL=${process.env.DEBUG_LEVEL})`,
-      "info"
-    );
-
     let engine = null;
+
+    // طباعة ملخص كل 30 ثانية بدون مسح الشاشة
+    let lastSummary = Date.now();
     const tickInterval = setInterval(() => {
       if (engine) {
         engine.tick();
-      } else {
-        dashboard.render();
+      }
+
+      // طباعة سطر ملخص دوري كل 30 ثانية
+      if (Date.now() - lastSummary > 30000) {
+        lastSummary = Date.now();
+        if (engine && engine.streamers.length > 0) {
+          const s = engine.streamers[0];
+          const farmedHours = (s.stats.totalSeconds / 3600).toFixed(3);
+          console.log(
+            chalk.magenta(
+              `[STATUS UPDATE] Streamer: ${s.user.username} (${s.status}) | Discord Verified: ${s.streamConfirmedByDiscord} | Total Farmed: ${farmedHours}h | Viewer: ${dashboard.viewerStatus}`
+            )
+          );
+        }
       }
     }, 1000);
 
@@ -44,26 +49,25 @@ async function main() {
       if (isExiting) return;
       isExiting = true;
       clearInterval(tickInterval);
-      dashboard.addLog("Exiting cleanly...", "warn");
+      console.log(chalk.yellow("\nShutting down stream engine..."));
       if (engine) engine.stop();
-      console.log(chalk.yellow("\nDisconnected from Discord. Exiting.\n"));
       process.exit(0);
     };
 
     process.on("SIGINT", handleExit);
     process.on("SIGTERM", handleExit);
   } catch (error) {
-    console.error(chalk.red("\nFatal error:"), error);
+    console.error(chalk.red("\n[FATAL STARTUP ERROR]:"), error);
     process.exit(1);
   }
 }
 
 process.on("unhandledRejection", (reason) => {
-  console.error("[UNHANDLED REJECTION]", reason);
+  console.error("[UNHANDLED REJECTION DETECTED]:", reason);
 });
 
 process.on("uncaughtException", (err) => {
-  console.error("[UNCAUGHT EXCEPTION]", err);
+  console.error("[UNCAUGHT EXCEPTION DETECTED]:", err);
 });
 
 main();
