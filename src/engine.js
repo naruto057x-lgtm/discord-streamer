@@ -49,6 +49,7 @@ export class StreamEngine {
     this.viewerReconnectTimer = null;
     this.statsSaveTimer = null;
     this.profileCheckTimer = null;
+    this.streamWatchdogTimer = null;
     this.dummyVideoPath = null;
 
     this.syncDashboardStreamers();
@@ -76,7 +77,6 @@ export class StreamEngine {
 
   tick() {
     for (const streamer of this.streamers) {
-      // العداد لا يعد ثانية واحدة إلا لو ديسكورد أكد أن البث شغال فعلياً!
       if (streamer.isStreaming && streamer.streamConfirmedByDiscord) {
         streamer.stats.totalSeconds += 1;
         streamer.sessionFarmedSeconds += 1;
@@ -95,7 +95,6 @@ export class StreamEngine {
     await Promise.all(this.streamers.map((s) => s.telemetry.init()));
 
     for (const streamer of this.streamers) {
-      // الاستماع لأحداث الديسكورد الخام لمراقبة البث
       streamer.client.on("raw", (packet) => {
         if (!this.isRunning) return;
 
@@ -166,6 +165,15 @@ export class StreamEngine {
       if (this.isRunning) await this.checkAllProfileBadges();
     }, 5 * 60 * 1000);
 
+    this.streamWatchdogTimer = setInterval(() => {
+      if (!this.isRunning) return;
+      const activeStreamers = this.streamers.filter((s) => s.isStreaming && s.streamConfirmedByDiscord);
+      const watchingCount = this.viewerManager.getWatchingCount();
+      if (activeStreamers.length > 0 && watchingCount < activeStreamers.length) {
+        this.triggerViewerWatch();
+      }
+    }, 10000);
+
     const logins = [
       ...this.streamers.map((s) => s.client.login(s.token)),
       this.viewerClient.login(this.config.VIEWER_TOKEN),
@@ -230,11 +238,9 @@ export class StreamEngine {
       this.log(`[STREAMER] ${streamer.user.username} joining VC: ${CHANNEL_ID}...`, "info");
       this.syncDashboardStreamers();
 
-      // 1. الانضمام للروم الصوتي
       await streamer.streamer.joinVoice(GUILD_ID, CHANNEL_ID);
       this.log(`[STREAMER] ${streamer.user.username} joined VC successfully!`, "success");
 
-      // 2. فحص صلاحيات البث في القناة
       const guild = streamer.client.guilds.cache.get(GUILD_ID);
       const channel = guild?.channels?.cache?.get(CHANNEL_ID);
       if (channel) {
@@ -244,7 +250,6 @@ export class StreamEngine {
         }
       }
 
-      // 3. تجهيز الـ Stream مع FFmpeg
       const effectiveFps = Math.max(FPS || 10, 5);
       const effectiveBitrate = Math.max(BITRATE_KBPS || 150, 100);
 
@@ -281,7 +286,6 @@ export class StreamEngine {
       streamer.status = "Opening Go-Live Stream...";
       this.syncDashboardStreamers();
 
-      // 4. إرسال Opcode 18 لفتح الشير سكرين صراحة
       this.log(`[STREAMER] Requesting Go-Live stream creation from Discord (Opcode 18)...`, "info");
       streamer.client.ws.broadcast({
         op: 18,
@@ -293,7 +297,6 @@ export class StreamEngine {
         },
       });
 
-      // مهلة للتأكد من موافقة ديسكورد
       setTimeout(() => {
         if (!streamer.streamConfirmedByDiscord && streamer.isStreaming) {
           this.log(`[STREAMER] Still waiting for Discord STREAM_CREATE packet. If stream doesn't appear, verify channel permissions.`, "warn");
@@ -303,7 +306,6 @@ export class StreamEngine {
       streamer.isStreaming = true;
       await streamer.telemetry.onStreamStarted(GUILD_ID, CHANNEL_ID);
 
-      // 5. بدء ضخ الفيديو عبر WebRTC
       this.log(`[STREAMER] Playing media pipeline to Discord WebRTC engine...`, "info");
       await playStream(streamOutput, streamer.streamer, {
         type: "go-live",
@@ -340,7 +342,7 @@ export class StreamEngine {
   }
 
   triggerViewerWatch() {
-    const activeStreamers = this.streamers.filter((s) => s.client.user);
+    const activeStreamers = this.streamers.filter((s) => s.client.user && s.isStreaming && s.streamConfirmedByDiscord);
     const { GUILD_ID, CHANNEL_ID } = this.config;
 
     for (const streamer of activeStreamers) {
@@ -354,6 +356,7 @@ export class StreamEngine {
     if (this.viewerReconnectTimer) clearTimeout(this.viewerReconnectTimer);
     if (this.statsSaveTimer) clearInterval(this.statsSaveTimer);
     if (this.profileCheckTimer) clearInterval(this.profileCheckTimer);
+    if (this.streamWatchdogTimer) clearInterval(this.streamWatchdogTimer);
 
     if (this.statsData) saveStats(this.statsData);
     this.viewerManager.stop();
