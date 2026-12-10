@@ -70,8 +70,12 @@ export class Dashboard {
   }
 
   render() {
-    const isMultiStreamer = this.streamers.length > 1;
+    // في بيئة الاستضافة السحابية كـ Railway لا نعيد رسم الصندوق لمنع إغراق اللوجز
+    if (process.env.PLAIN_LOGS === "true" || !process.stdout.isTTY) {
+      return;
+    }
 
+    const isMultiStreamer = this.streamers.length > 1;
     let streamerContent = [];
 
     if (!isMultiStreamer && this.streamers.length === 1) {
@@ -90,7 +94,7 @@ export class Dashboard {
       const progressBar = createProgressBar(progress.progressPercent, 28);
 
       let statusColor = chalk.yellow;
-      if (s.status === "Broadcasting") statusColor = chalk.green;
+      if (s.status.includes("LIVE") || s.status === "Broadcasting") statusColor = chalk.green;
       if (s.status.includes("Error") || s.status.includes("Rejoining")) statusColor = chalk.red;
 
       streamerContent = [
@@ -138,7 +142,7 @@ export class Dashboard {
         const progressBar = createProgressBar(progress.progressPercent, 20);
 
         let statusColor = chalk.yellow;
-        if (s.status === "Broadcasting") statusColor = chalk.green;
+        if (s.status.includes("LIVE") || s.status === "Broadcasting") statusColor = chalk.green;
         if (s.status.includes("Error") || s.status.includes("Rejoining")) statusColor = chalk.red;
 
         streamerContent.push(
