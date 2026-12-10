@@ -4,6 +4,18 @@ import { BADGE_TIERS } from "./constants.js";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
 const STATS_FILE = path.join(DATA_DIR, "stats.json");
+const STATS_BACKUP_FILE = path.join(DATA_DIR, "stats.json.bak");
+const STATS_TMP_FILE = path.join(DATA_DIR, "stats.json.tmp");
+
+function readValidStatsFile(filePath) {
+  if (!fs.existsSync(filePath)) return null;
+  const raw = fs.readFileSync(filePath, "utf-8");
+  const parsed = JSON.parse(raw);
+  if (parsed && parsed.streamers && typeof parsed.streamers === "object") {
+    return parsed;
+  }
+  return null;
+}
 
 export function loadStats() {
   try {
@@ -11,13 +23,25 @@ export function loadStats() {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
 
-    if (fs.existsSync(STATS_FILE)) {
-      const data = JSON.parse(fs.readFileSync(STATS_FILE, "utf-8"));
-      if (data.streamers && typeof data.streamers === "object") {
-        return data;
-      }
+    try {
+      const primary = readValidStatsFile(STATS_FILE);
+      if (primary) return primary;
+    } catch (err) {
+      console.warn(`[STORAGE] Primary stats.json failed to parse (${err.message}). Trying backup...`);
     }
-  } catch {}
+
+    try {
+      const backup = readValidStatsFile(STATS_BACKUP_FILE);
+      if (backup) {
+        console.warn("[STORAGE] Restored stats from stats.json.bak.");
+        return backup;
+      }
+    } catch (err) {
+      console.warn(`[STORAGE] Backup stats.json.bak also unreadable (${err.message}).`);
+    }
+  } catch (err) {
+    console.warn(`[STORAGE] Unable to initialize data directory: ${err.message}`);
+  }
 
   return { streamers: {} };
 }
@@ -28,28 +52,38 @@ export function saveStats(statsData) {
       fs.mkdirSync(DATA_DIR, { recursive: true });
     }
 
-    fs.writeFileSync(
-      STATS_FILE,
-      JSON.stringify(
-        {
-          streamers: statsData.streamers || {},
-          lastUpdated: new Date().toISOString(),
-        },
-        null,
-        2
-      ),
-      "utf-8"
+    const payload = JSON.stringify(
+      {
+        streamers: statsData?.streamers || {},
+        lastUpdated: new Date().toISOString(),
+      },
+      null,
+      2
     );
-  } catch {}
+
+    fs.writeFileSync(STATS_TMP_FILE, payload, "utf-8");
+    if (fs.existsSync(STATS_FILE)) {
+      try {
+        fs.copyFileSync(STATS_FILE, STATS_BACKUP_FILE);
+      } catch {}
+    }
+    fs.renameSync(STATS_TMP_FILE, STATS_FILE);
+  } catch (err) {
+    console.warn(`[STORAGE] Failed to save stats atomically: ${err.message}`);
+  }
 }
 
 export function parseStreamingBadgeFromProfile(data) {
   try {
-    const badges = data?.badges || [];
+    const badges = Array.isArray(data?.badges)
+      ? data.badges
+      : Array.isArray(data?.user_profile?.badges)
+      ? data.user_profile.badges
+      : [];
 
     for (const badge of badges) {
-      const id = (badge.id || "").toLowerCase();
-      const desc = (badge.description || "").toLowerCase();
+      const id = String(badge?.id || "").toLowerCase();
+      const desc = String(badge?.description || "").toLowerCase();
 
       const isStreamBadge =
         id.includes("stream") ||
