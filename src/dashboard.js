@@ -12,7 +12,8 @@ function createProgressBar(percent, length = 26) {
   return `[${bar}] ${chalk.bold.yellow(clamped.toFixed(1) + "%")}`;
 }
 
-function formatDuration(totalSeconds) {
+function formatDuration(rawSeconds) {
+  const totalSeconds = Math.floor(Math.max(0, Number(rawSeconds) || 0));
   const days = Math.floor(totalSeconds / 86400);
   const hours = Math.floor((totalSeconds % 86400) / 3600);
   const minutes = Math.floor((totalSeconds % 3600) / 60);
@@ -70,7 +71,6 @@ export class Dashboard {
   }
 
   render() {
-    // في بيئة الاستضافة السحابية كـ Railway لا نعيد رسم الصندوق لمنع إغراق اللوجز
     if (process.env.PLAIN_LOGS === "true" || !process.stdout.isTTY) {
       return;
     }
