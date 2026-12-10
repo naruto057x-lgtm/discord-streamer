@@ -4,7 +4,10 @@ import { spawnSync } from "child_process";
 
 export function injectFFmpegPath() {
   if (fs.existsSync("/usr/bin/ffmpeg")) {
-    process.env.PATH = `/usr/bin:${process.env.PATH || ""}`;
+    const parts = (process.env.PATH || "").split(path.delimiter).filter(Boolean);
+    if (!parts.includes("/usr/bin")) {
+      process.env.PATH = ["/usr/bin", ...parts].join(path.delimiter);
+    }
   }
 }
 
@@ -51,4 +54,39 @@ export async function ensureDummyMedia() {
 
   console.log(`[MEDIA] Dummy stream ready at: ${outputPath}`);
   return outputPath;
+}
+
+export async function ensureStreamPreviewImage(videoPath) {
+  injectFFmpegPath();
+
+  try {
+    const assetsDir = path.resolve(process.cwd(), "assets");
+    if (!fs.existsSync(assetsDir)) {
+      fs.mkdirSync(assetsDir, { recursive: true });
+    }
+
+    const previewPath = path.join(assetsDir, "preview.jpg");
+    const sourceVideo = videoPath || path.join(assetsDir, "dummy_stream.mp4");
+
+    if (!fs.existsSync(previewPath) || fs.statSync(previewPath).size < 500) {
+      if (!fs.existsSync(sourceVideo)) {
+        return null;
+      }
+
+      const res = spawnSync(
+        "ffmpeg",
+        ["-y", "-ss", "1", "-i", sourceVideo, "-frames:v", "1", "-q:v", "6", previewPath],
+        { stdio: "ignore" }
+      );
+
+      if (res.error || res.status !== 0 || !fs.existsSync(previewPath)) {
+        return null;
+      }
+    }
+
+    const base64 = fs.readFileSync(previewPath).toString("base64");
+    return `data:image/jpeg;base64,${base64}`;
+  } catch {
+    return null;
+  }
 }
