@@ -35,7 +35,6 @@ export class StreamWatchSession {
   start() {
     if (this.isClosed) return;
     try {
-      // إبقاء المنفذ كما هو إذا كان 8443 أو إزالة 443 الافتراضي
       const cleanEndpoint = this.endpoint.replace(":443", "");
       const wsUrl = `wss://${cleanEndpoint}/?v=8`;
       this.logger(`Connecting Viewer RTC WebSocket to ${wsUrl}...`);
@@ -96,7 +95,7 @@ export class StreamWatchSession {
       });
     } else if (op === VoiceOpCodes.READY) {
       this.isReady = true;
-      this.logger(`Viewer RTC READY received! Viewer is now ACTIVELY WATCHING stream: ${this.streamKey}`);
+      this.logger(`Viewer RTC READY received! Active subscription verified by Discord! Watching: ${this.streamKey}`);
       if (this.onReady) this.onReady(this.streamKey);
     }
   }
@@ -237,7 +236,7 @@ export class WatcherManager {
       this.streamer.voiceConnection?.session_id;
 
     if (!sessionId || !this.client.user) {
-      this.log(`Cannot connect to stream ${streamKey}: sessionId or user not available yet.`);
+      this.log(`Waiting for session ID to connect to stream ${streamKey}...`);
       return;
     }
 
@@ -252,7 +251,7 @@ export class WatcherManager {
       sessionId,
       logger: (msg) => this.log(msg),
       onReady: (key) => {
-        this.log(`Successfully watching stream! (Active viewer verified by Discord)`);
+        this.log(`Actively WATCHING stream of ${key}! (Viewer verified by Discord SFU)`);
         this.updateDashboardStatus();
       },
       onClose: (key) => {
@@ -277,7 +276,6 @@ export class WatcherManager {
   watchStream(streamKey) {
     if (!this.isRunning) return;
 
-    // فحص مباشر بدون الاعتماد على status.started القديمة
     const currentVoiceChannelId = this.client.guilds.cache.get(this.guildId)?.members?.me?.voice?.channelId;
     const inVoice = Boolean(currentVoiceChannelId === this.channelId || this.streamer.voiceConnection);
 
@@ -301,8 +299,10 @@ export class WatcherManager {
 
     if (typeof this.client.ws.broadcast === "function") {
       this.client.ws.broadcast(payload);
-    } else if (this.client.ws.shards?.first()) {
+    } else if (this.client.ws.shards && this.client.ws.shards.size > 0) {
       this.client.ws.shards.first().send(payload);
+    } else if (typeof this.client.ws.send === "function") {
+      this.client.ws.send(payload);
     }
   }
 
