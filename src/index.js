@@ -6,7 +6,6 @@ async function main() {
   try {
     const config = await loadConfig();
 
-    // تشغيل وضع اللوجز الخطية النظيفة للاستضافة السحابية
     process.env.PLAIN_LOGS = "true";
 
     const { StreamEngine } = await import("./engine.js");
@@ -19,14 +18,12 @@ async function main() {
     const dashboard = new Dashboard(config);
     let engine = null;
 
-    // طباعة ملخص كل 30 ثانية بدون مسح الشاشة
     let lastSummary = Date.now();
     const tickInterval = setInterval(() => {
       if (engine) {
         engine.tick();
       }
 
-      // طباعة سطر ملخص دوري كل 30 ثانية
       if (Date.now() - lastSummary > 30000) {
         lastSummary = Date.now();
         if (engine && engine.streamers.length > 0) {
