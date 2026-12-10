@@ -1,10 +1,9 @@
 import { Client } from "@lng2004/discord.js-selfbot-v13";
-import { Streamer, prepareStream, playStream } from "@dank074/discord-video-stream";
+import { Streamer, prepareStream, playStream, Encoders } from "@dank074/discord-video-stream";
 import { ensureDummyMedia, injectFFmpegPath } from "./media.js";
 import { loadStats, saveStats, detectProfileStreamingBadge } from "./storage.js";
 import { TelemetryService } from "./telemetry.js";
 import { WatcherManager } from "./watcher.js";
-import { Streamer, prepareStream, playStream, Encoders } from "@dank074/discord-video-stream";
 
 export class StreamEngine {
   constructor(config, dashboard) {
@@ -94,7 +93,7 @@ export class StreamEngine {
         await this.startStreamerBroadcast(streamer);
       });
 
-streamer.client.on("voiceStateUpdate", (oldState, newState) => {
+      streamer.client.on("voiceStateUpdate", (oldState, newState) => {
         if (!this.isRunning || newState.id !== streamer.user.id) return;
 
         if (!newState.channelId) {
@@ -239,14 +238,9 @@ streamer.client.on("voiceStateUpdate", (oldState, newState) => {
         streamer.streamer?.stopStream();
       } catch {}
 
-      if (streamer.client.guilds.cache.get(GUILD_ID)?.members?.me?.voice?.channelId) {
-        try {
-          streamer.streamer?.leaveVoice();
-          await new Promise((r) => setTimeout(r, 1500));
-        } catch {}
+      if (!streamer.streamer) {
+        streamer.streamer = new Streamer(streamer.client);
       }
-
-      streamer.streamer = new Streamer(streamer.client);
 
       streamer.status = "Joining channel...";
       this.syncDashboardStreamers();
@@ -263,7 +257,10 @@ streamer.client.on("voiceStateUpdate", (oldState, newState) => {
       const effectiveBitrate = Math.max(BITRATE_KBPS || 150, 100);
 
       const encoder = typeof Encoders?.software === "function"
-        ? Encoders.software({ x264: { preset: "ultrafast" } })
+        ? Encoders.software({
+            x264: { preset: "ultrafast" },
+            x265: { preset: "ultrafast" },
+          })
         : undefined;
 
       const media = await prepareStream(this.dummyVideoPath, {
@@ -297,6 +294,7 @@ streamer.client.on("voiceStateUpdate", (oldState, newState) => {
           width: 480,
           height: 270,
           frameRate: effectiveFps,
+          signal: streamer.streamCancelController.signal,
         },
         streamer.streamCancelController.signal
       );
