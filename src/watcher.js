@@ -15,15 +15,16 @@ const VoiceOpCodes = {
 };
 
 export class StreamWatchSession {
-  constructor({ streamKey, endpoint, token, rtcServerId, userId, sessionId, onReady, onClose }) {
+  constructor({ streamKey, endpoint, token, rtcServerId, userId, sessionId, onReady, onClose, logger }) {
     this.streamKey = streamKey;
-    this.endpoint = endpoint.replace(":443", "");
+    this.endpoint = endpoint;
     this.token = token;
     this.rtcServerId = rtcServerId;
     this.userId = userId;
     this.sessionId = sessionId;
     this.onReady = onReady;
     this.onClose = onClose;
+    this.logger = logger || console.log;
 
     this.ws = null;
     this.heartbeatTimer = null;
@@ -34,10 +35,15 @@ export class StreamWatchSession {
   start() {
     if (this.isClosed) return;
     try {
-      this.ws = new WebSocket(`wss://${this.endpoint}/?v=8`);
+      // إبقاء المنفذ كما هو إذا كان 8443 أو إزالة 443 الافتراضي
+      const cleanEndpoint = this.endpoint.replace(":443", "");
+      const wsUrl = `wss://${cleanEndpoint}/?v=8`;
+      this.logger(`Connecting Viewer RTC WebSocket to ${wsUrl}...`);
+
+      this.ws = new WebSocket(wsUrl);
 
       this.ws.on("open", () => {
-        // Awaiting HELLO (op 8)
+        this.logger(`Viewer RTC WebSocket connected! Awaiting HELLO...`);
       });
 
       this.ws.on("message", (raw) => {
@@ -47,15 +53,17 @@ export class StreamWatchSession {
         } catch {}
       });
 
-      this.ws.on("error", () => {
-        // Handled via close
+      this.ws.on("error", (err) => {
+        this.logger(`Viewer RTC WebSocket error: ${err.message}`);
       });
 
-      this.ws.on("close", () => {
+      this.ws.on("close", (code, reason) => {
+        this.logger(`Viewer RTC WebSocket closed (code: ${code}, reason: ${reason?.toString() || "none"})`);
         this.cleanup();
         if (this.onClose) this.onClose(this.streamKey);
       });
-    } catch {
+    } catch (err) {
+      this.logger(`Viewer RTC initialization failed: ${err.message}`);
       this.cleanup();
       if (this.onClose) this.onClose(this.streamKey);
     }
@@ -66,6 +74,7 @@ export class StreamWatchSession {
 
     if (op === VoiceOpCodes.HELLO) {
       const interval = d.heartbeat_interval || 30000;
+      this.logger(`Viewer RTC HELLO received (heartbeat: ${interval}ms). Sending IDENTIFY...`);
       this.startHeartbeat(interval);
 
       this.send({
@@ -87,6 +96,7 @@ export class StreamWatchSession {
       });
     } else if (op === VoiceOpCodes.READY) {
       this.isReady = true;
+      this.logger(`Viewer RTC READY received! Viewer is now ACTIVELY WATCHING stream: ${this.streamKey}`);
       if (this.onReady) this.onReady(this.streamKey);
     }
   }
@@ -135,12 +145,18 @@ export class WatcherManager {
     this.dashboard = dashboard;
 
     this.streamer = new Streamer(client);
-    this.activeSessions = new Map(); // streamKey -> StreamWatchSession
-    this.pendingData = new Map(); // streamKey -> { rtcServerId, endpoint, token }
+    this.activeSessions = new Map();
+    this.pendingData = new Map();
     this.sessionId = null;
     this.isRunning = false;
 
     this.setupListeners();
+  }
+
+  log(msg) {
+    const time = new Date().toLocaleTimeString();
+    console.log(`[${time}] [VIEWER] ${msg}`);
+    this.dashboard?.addLog(`[VIEWER] ${msg}`, "info");
   }
 
   setupListeners() {
@@ -156,24 +172,25 @@ export class WatcherManager {
       } else if (packet.t === "STREAM_CREATE") {
         const { stream_key, rtc_server_id } = packet.d || {};
         if (!stream_key) return;
+        this.log(`Received Discord STREAM_CREATE for ${stream_key}`);
         const entry = this.pendingData.get(stream_key) || {};
-        entry.rtcServerId = rtc_server_id;
+        if (rtc_server_id) entry.rtcServerId = rtc_server_id;
         this.pendingData.set(stream_key, entry);
         this.checkAndConnectSession(stream_key);
       } else if (packet.t === "STREAM_SERVER_UPDATE") {
         const { stream_key, endpoint, token, rtc_server_id } = packet.d || {};
         if (!stream_key) return;
+        this.log(`Received Discord STREAM_SERVER_UPDATE for ${stream_key} (endpoint: ${endpoint})`);
         const entry = this.pendingData.get(stream_key) || {};
         entry.endpoint = endpoint;
         entry.token = token;
-        if (rtc_server_id) {
-          entry.rtcServerId = rtc_server_id;
-        }
+        if (rtc_server_id) entry.rtcServerId = rtc_server_id;
         this.pendingData.set(stream_key, entry);
         this.checkAndConnectSession(stream_key);
       } else if (packet.t === "STREAM_DELETE") {
         const { stream_key } = packet.d || {};
         if (stream_key) {
+          this.log(`Stream ended: ${stream_key}`);
           this.stopSession(stream_key);
         }
       }
@@ -183,17 +200,17 @@ export class WatcherManager {
   async start() {
     this.isRunning = true;
     try {
-      this.dashboard?.setViewerStatus("Joining channel (WebRTC)...");
+      this.dashboard?.setViewerStatus("Joining channel...");
       try {
         this.streamer.leaveVoice();
       } catch {}
       await this.streamer.joinVoice(this.guildId, this.channelId);
       this.sessionId = this.streamer.voiceConnection?.session_id || this.sessionId;
       this.dashboard?.setViewerStatus("In channel");
-      this.dashboard?.addLog("Viewer joined voice channel (WebRTC active)", "success");
+      this.log("Viewer joined voice channel successfully!");
     } catch (err) {
       this.dashboard?.setViewerStatus("Voice error");
-      this.dashboard?.addLog(`Viewer voice connection failed: ${err.message}`, "error");
+      this.log(`Viewer voice join error: ${err.message}`);
       throw err;
     }
   }
@@ -201,16 +218,30 @@ export class WatcherManager {
   checkAndConnectSession(streamKey) {
     if (!this.isRunning) return;
     const data = this.pendingData.get(streamKey);
-    if (!data || !data.endpoint || !data.token) return;
-    if (this.activeSessions.has(streamKey)) return;
+    if (!data || !data.endpoint || !data.token) {
+      return;
+    }
+    if (this.activeSessions.has(streamKey)) {
+      return;
+    }
 
-    const rtcServerId = data.rtcServerId
-      || this.streamer.voiceConnection?.streamConnection?.serverId
-      || this.guildId;
-    if (!rtcServerId) return;
+    const rtcServerId =
+      data.rtcServerId ||
+      this.streamer.voiceConnection?.streamConnection?.serverId ||
+      this.guildId;
 
-    const sessionId = this.sessionId || this.streamer.voiceConnection?.session_id;
-    if (!sessionId || !this.client.user) return;
+    const sessionId =
+      this.sessionId ||
+      this.client.guilds.cache.get(this.guildId)?.members?.me?.voice?.sessionId ||
+      this.streamer.voiceConnection?.sessionId ||
+      this.streamer.voiceConnection?.session_id;
+
+    if (!sessionId || !this.client.user) {
+      this.log(`Cannot connect to stream ${streamKey}: sessionId or user not available yet.`);
+      return;
+    }
+
+    this.log(`Starting WebRTC stream consumption for ${streamKey}...`);
 
     const session = new StreamWatchSession({
       streamKey,
@@ -219,9 +250,9 @@ export class WatcherManager {
       rtcServerId,
       userId: this.client.user.id,
       sessionId,
+      logger: (msg) => this.log(msg),
       onReady: (key) => {
-        const username = key.split(":").pop();
-        this.dashboard?.addLog(`Viewer watching stream: ${username} (RTC connected)`, "success");
+        this.log(`Successfully watching stream! (Active viewer verified by Discord)`);
         this.updateDashboardStatus();
       },
       onClose: (key) => {
@@ -246,12 +277,12 @@ export class WatcherManager {
   watchStream(streamKey) {
     if (!this.isRunning) return;
 
-    // التحقق المباشر من وجود البوت في الروم الصوتي دون الاعتماد على status.started غير الموجودة في v7
+    // فحص مباشر بدون الاعتماد على status.started القديمة
     const currentVoiceChannelId = this.client.guilds.cache.get(this.guildId)?.members?.me?.voice?.channelId;
     const inVoice = Boolean(currentVoiceChannelId === this.channelId || this.streamer.voiceConnection);
 
     if (!inVoice) {
-      this.dashboard?.addLog("Viewer not in voice yet, deferring stream watch...", "warn");
+      this.log(`Viewer not in voice channel yet, waiting to watch ${streamKey}...`);
       return;
     }
 
@@ -259,12 +290,20 @@ export class WatcherManager {
       return;
     }
 
-    this.client.ws.broadcast({
+    this.log(`Sending Gateway Opcode 20 (STREAM_WATCH) for ${streamKey}...`);
+
+    const payload = {
       op: 20,
       d: {
         stream_key: streamKey,
       },
-    });
+    };
+
+    if (typeof this.client.ws.broadcast === "function") {
+      this.client.ws.broadcast(payload);
+    } else if (this.client.ws.shards?.first()) {
+      this.client.ws.shards.first().send(payload);
+    }
   }
 
   stopSession(streamKey) {
