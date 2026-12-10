@@ -15,6 +15,6 @@ RUN npm install --omit=dev
 
 COPY . .
 
-RUN node -e "import('./src/media.js').then(m => m.ensureDummyMedia())"
+RUN node -e "import('./src/media.js').then(async (m) => { const p = await m.ensureDummyMedia(); await m.ensureStreamPreviewImage(p); })"
 
-CMD ["npm", "start"]
+CMD ["node", "src/index.js"]
