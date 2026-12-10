@@ -34,6 +34,7 @@ export class StreamWatchSession {
     this.heartbeatTimer = null;
     this.isReady = false;
     this.isClosed = false;
+    this.lastSeq = 0;
   }
 
   start() {
@@ -52,8 +53,11 @@ export class StreamWatchSession {
       this.ws.on("message", (raw) => {
         try {
           const str = raw.toString("utf-8");
-          if (!str.startsWith("{")) return; // تجاهل الرسائل الثنائية الخاصة بـ MLS
+          if (!str.startsWith("{")) return;
           const packet = JSON.parse(str);
+          if (packet.seq !== undefined) {
+            this.lastSeq = packet.seq;
+          }
           this.handlePacket(packet);
         } catch {}
       });
@@ -79,10 +83,9 @@ export class StreamWatchSession {
 
     if (op === VoiceOpCodes.HELLO) {
       const interval = d.heartbeat_interval || 13750;
-      this.logger(`Viewer RTC HELLO received (heartbeat: ${interval}ms). Sending IDENTIFY with DAVE E2EE protocol...`);
+      this.logger(`Viewer RTC HELLO received (heartbeat: ${interval}ms). Sending IDENTIFY with DAVE E2EE...`);
       this.startHeartbeat(interval);
 
-      // هنا تم إضافة max_dave_protocol_version: 1 لحل مشكلة 4017 نهائياً
       this.send({
         op: VoiceOpCodes.IDENTIFY,
         d: {
@@ -102,11 +105,27 @@ export class StreamWatchSession {
         },
       });
     } else if (op === VoiceOpCodes.READY) {
+      // إرسال Select Protocol فوراً لإتمام الـ Handshake ومنع خطأ 4006
+      const chosenMode = (d.modes && d.modes[0]) || "aead_aes256_gcm_rtpsize";
+      this.logger(`Viewer RTC READY received! Completing handshake with SELECT_PROTOCOL (${chosenMode})...`);
+
+      this.send({
+        op: VoiceOpCodes.SELECT_PROTOCOL,
+        d: {
+          protocol: "udp",
+          data: {
+            address: "127.0.0.1",
+            port: 1234,
+            mode: chosenMode,
+          },
+        },
+      });
+    } else if (op === VoiceOpCodes.SESSION_DESCRIPTION) {
+      // الـ Handshake اكتمل بنجاح تام وتم تثبيت الجلسة على سيرفرات ديسكورد
       this.isReady = true;
-      this.logger(`Viewer RTC READY received! Active subscription verified by Discord! Watching: ${this.streamKey}`);
+      this.logger(`Viewer RTC SESSION_DESCRIPTION confirmed! Active consumption locked 24/7 for: ${this.streamKey}`);
       if (this.onReady) this.onReady(this.streamKey);
     } else if (op === VoiceOpCodes.DAVE_PREPARE_TRANSITION || op === VoiceOpCodes.DAVE_PREPARE_EPOCH) {
-      // الرد على تغييرات مفاتيح التشفير للحفاظ على استمرارية الاتصال
       if (d?.transition_id !== undefined) {
         this.send({
           op: VoiceOpCodes.DAVE_TRANSITION_READY,
@@ -127,9 +146,13 @@ export class StreamWatchSession {
   startHeartbeat(interval) {
     if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
     this.heartbeatTimer = setInterval(() => {
+      // إرسال تركيبة Gateway v8 الصحيحة مع seq_ack
       this.send({
         op: VoiceOpCodes.HEARTBEAT,
-        d: Date.now(),
+        d: {
+          t: Date.now(),
+          seq_ack: this.lastSeq || 0,
+        },
       });
     }, interval * 0.9);
   }
@@ -274,14 +297,15 @@ export class WatcherManager {
       },
       onClose: (key) => {
         this.activeSessions.delete(key);
+        this.pendingData.delete(key); // مسح البيانات القديمة لطلب بيانات جديدة ونظيفة
         this.updateDashboardStatus();
 
-        if (this.isRunning && this.pendingData.has(key)) {
+        if (this.isRunning) {
           setTimeout(() => {
-            if (this.isRunning && this.pendingData.has(key) && !this.activeSessions.has(key)) {
+            if (this.isRunning && !this.activeSessions.has(key)) {
               this.watchStream(key);
             }
-          }, 5000);
+          }, 3000);
         }
       },
     });
