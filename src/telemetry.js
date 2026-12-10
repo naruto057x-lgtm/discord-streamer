@@ -1,63 +1,175 @@
 import crypto from "crypto";
 
-const USER_AGENT =
+const FALLBACK_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) discord/1.0.9253 Chrome/148.0.7778.280 " +
   "Electron/42.7.1 Safari/537.36";
 
+let cachedImpitClient = null;
+let impitChecked = false;
+
+async function getHttpFetch() {
+  if (!impitChecked) {
+    impitChecked = true;
+    try {
+      const { Impit } = await import("impit");
+      cachedImpitClient = new Impit({ browser: "chrome" });
+    } catch {
+      cachedImpitClient = null;
+    }
+  }
+  return cachedImpitClient ? (url, init) => cachedImpitClient.fetch(url, init) : globalThis.fetch;
+}
+
+async function fetchWithTimeout(url, init, timeoutMs = 10000) {
+  const httpFetch = await getHttpFetch();
+  let timer = null;
+  try {
+    return await Promise.race([
+      httpFetch(url, init),
+      new Promise((_, reject) => {
+        timer = setTimeout(() => reject(new Error(`HTTP timeout after ${timeoutMs}ms`)), timeoutMs);
+      }),
+    ]);
+  } finally {
+    if (timer) clearTimeout(timer);
+  }
+}
+
+export function buildDiscordClientIdentity(client) {
+  const wsProps = client?.options?.ws?.properties || {};
+  const httpHeaders = client?.options?.http?.headers || {};
+
+  const userAgent =
+    wsProps.browser_user_agent ||
+    httpHeaders["User-Agent"] ||
+    httpHeaders["user-agent"] ||
+    FALLBACK_USER_AGENT;
+
+  const props = {
+    os: wsProps.os || "Windows",
+    browser: wsProps.browser || "Discord Client",
+    release_channel: wsProps.release_channel || "stable",
+    client_version: wsProps.client_version || "1.0.9253",
+    os_version: wsProps.os_version || "10.0.26200",
+    os_arch: wsProps.os_arch || "x64",
+    app_arch: wsProps.app_arch || "x64",
+    system_locale: wsProps.system_locale || "en-US",
+    has_client_mods: wsProps.has_client_mods ?? false,
+    browser_user_agent: userAgent,
+    browser_version: wsProps.browser_version || "42.7.1",
+    os_sdk_version: wsProps.os_sdk_version || "26200",
+    client_build_number: wsProps.client_build_number || 594031,
+    native_build_number: wsProps.native_build_number || 88414,
+    client_event_source: wsProps.client_event_source ?? null,
+    client_app_state: "focused",
+  };
+
+  return {
+    userAgent,
+    superProperties: Buffer.from(JSON.stringify(props)).toString("base64"),
+    rawProps: props,
+  };
+}
+
+export async function uploadStreamPreview({ token, client, streamKey, thumbnailDataUrl }) {
+  if (!token || !streamKey || !thumbnailDataUrl) return false;
+  if (!/^[a-zA-Z0-9:_-]+$/.test(streamKey)) return false;
+
+  try {
+    const { userAgent, superProperties } = buildDiscordClientIdentity(client);
+    const res = await fetchWithTimeout(
+      `https://discord.com/api/v9/streams/${streamKey}/preview`,
+      {
+        method: "POST",
+        headers: {
+          authorization: token.trim(),
+          "content-type": "application/json",
+          origin: "https://discord.com",
+          referer: "https://discord.com/channels/@me",
+          "user-agent": userAgent,
+          "x-super-properties": superProperties,
+        },
+        body: JSON.stringify({ thumbnail: thumbnailDataUrl }),
+      },
+      10000
+    );
+
+    return res.ok;
+  } catch {
+    return false;
+  }
+}
+
 export class TelemetryService {
-  constructor(token, user) {
+  constructor(token, user, client = null, logger = null) {
     this.token = token.trim();
     this.user = user;
+    this.client = client;
+    this.logger = logger;
+
+    const identity = buildDiscordClientIdentity(client);
+    this.userAgent = identity.userAgent;
+    this.superProperties = identity.superProperties;
+
     this.analyticsToken = null;
-    this.superProperties = this.buildSuperProperties();
+    this.lastInitAttemptAt = 0;
+    this.initCooldownMs = 15 * 60 * 1000;
+
     this.streamStartTime = null;
+    this.lastHeartbeatTime = null;
     this.heartbeatTimer = null;
+    this.heartbeatInFlight = false;
+    this.isActive = false;
+    this.isDestroyed = false;
+
     this.heartbeatSessionId = crypto.randomUUID();
     this.launchSignature = crypto.randomUUID();
     this.sequence = 0;
   }
 
-  buildSuperProperties() {
-    const props = {
-      os: "Windows",
-      browser: "Discord Client",
-      release_channel: "stable",
-      client_version: "1.0.9253",
-      os_version: "10.0.26200",
-      os_arch: "x64",
-      app_arch: "x64",
-      system_locale: "en-US",
-      has_client_mods: false,
-      browser_user_agent: USER_AGENT,
-      browser_version: "42.7.1",
-      os_sdk_version: "26200",
-      client_build_number: 594031,
-      native_build_number: 88414,
-      client_event_source: null,
-      client_app_state: "focused",
-    };
-    return Buffer.from(JSON.stringify(props)).toString("base64");
+  refreshIdentity() {
+    const identity = buildDiscordClientIdentity(this.client);
+    this.userAgent = identity.userAgent;
+    this.superProperties = identity.superProperties;
   }
 
-  async init() {
+  async init(force = false) {
+    if (this.isDestroyed) return false;
+    const now = Date.now();
+    if (!force && this.analyticsToken) return true;
+    if (!force && now - this.lastInitAttemptAt < this.initCooldownMs) {
+      return false;
+    }
+
+    this.lastInitAttemptAt = now;
+    this.refreshIdentity();
+
     try {
-      const res = await fetch("https://discord.com/api/v9/users/@me?with_analytics_token=true", {
-        headers: {
-          authorization: this.token,
-          "user-agent": USER_AGENT,
-          "x-super-properties": this.superProperties,
+      const res = await fetchWithTimeout(
+        "https://discord.com/api/v9/users/@me?with_analytics_token=true",
+        {
+          headers: {
+            authorization: this.token,
+            origin: "https://discord.com",
+            referer: "https://discord.com/channels/@me",
+            "user-agent": this.userAgent,
+            "x-super-properties": this.superProperties,
+          },
         },
-        signal: AbortSignal.timeout(10000),
-      });
+        10000
+      );
 
       if (res.ok) {
         const data = await res.json();
-        if (data.analytics_token) {
+        if (data?.analytics_token) {
           this.analyticsToken = data.analytics_token;
+          return true;
         }
       }
+      return false;
     } catch {
+      return false;
     }
   }
 
@@ -67,18 +179,24 @@ export class TelemetryService {
   }
 
   async postScienceEvents(events) {
+    if (this.isDestroyed) return false;
+
     try {
       if (!this.analyticsToken) {
-        await this.init();
+        await this.init(false);
+      }
+      if (!this.analyticsToken) {
+        return false;
       }
 
+      const now = Date.now();
       const payload = {
         token: this.analyticsToken,
         events: events.map((ev) => ({
           type: ev.type,
           properties: {
-            client_track_timestamp: Date.now(),
-            client_send_timestamp: Date.now(),
+            client_track_timestamp: now,
+            client_send_timestamp: now,
             client_heartbeat_session_id: this.heartbeatSessionId,
             launch_signature: this.launchSignature,
             event_sequence_number: this.nextSequence(),
@@ -88,29 +206,46 @@ export class TelemetryService {
         })),
       };
 
-      const res = await fetch("https://discord.com/api/v9/science", {
-        method: "POST",
-        headers: {
-          authorization: this.token,
-          "content-type": "application/json",
-          origin: "https://discord.com",
-          referer: "https://discord.com/channels/@me",
-          "user-agent": USER_AGENT,
-          "x-super-properties": this.superProperties,
+      const res = await fetchWithTimeout(
+        "https://discord.com/api/v9/science",
+        {
+          method: "POST",
+          headers: {
+            authorization: this.token,
+            "content-type": "application/json",
+            origin: "https://discord.com",
+            referer: "https://discord.com/channels/@me",
+            "user-agent": this.userAgent,
+            "x-super-properties": this.superProperties,
+          },
+          body: JSON.stringify(payload),
         },
-        body: JSON.stringify(payload),
-        signal: AbortSignal.timeout(10000),
-      });
+        10000
+      );
 
-      return res.status === 204;
+      if (res.status === 401 || res.status === 403) {
+        this.analyticsToken = null;
+      }
+
+      return res.status === 204 || res.ok;
     } catch {
       return false;
     }
   }
 
   async onStreamStarted(guildId, channelId) {
-    this.streamStartTime = Date.now();
+    if (this.isDestroyed) return;
+
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
+
+    const now = Date.now();
+    this.streamStartTime = now;
+    this.lastHeartbeatTime = now;
     this.heartbeatSessionId = crypto.randomUUID();
+    this.isActive = true;
 
     await this.postScienceEvents([
       {
@@ -131,23 +266,35 @@ export class TelemetryService {
       },
     ]);
 
-    if (this.heartbeatTimer) clearInterval(this.heartbeatTimer);
-    this.heartbeatTimer = setInterval(async () => {
-      if (!this.streamStartTime) return;
-      const totalDurationMs = Date.now() - this.streamStartTime;
+    if (!this.isActive || this.isDestroyed) return;
 
-      await this.postScienceEvents([
-        {
-          type: "video_stream_heartbeat",
-          properties: {
-            guild_id: guildId,
-            channel_id: channelId,
-            channel_type: 2,
-            duration_tracked_ms: 60000,
-            total_duration_ms: totalDurationMs,
+    this.heartbeatTimer = setInterval(async () => {
+      if (!this.isActive || this.isDestroyed || !this.streamStartTime || this.heartbeatInFlight) {
+        return;
+      }
+
+      this.heartbeatInFlight = true;
+      try {
+        const tickNow = Date.now();
+        const trackedMs = Math.max(1000, tickNow - (this.lastHeartbeatTime || tickNow));
+        const totalDurationMs = tickNow - this.streamStartTime;
+        this.lastHeartbeatTime = tickNow;
+
+        await this.postScienceEvents([
+          {
+            type: "video_stream_heartbeat",
+            properties: {
+              guild_id: guildId,
+              channel_id: channelId,
+              channel_type: 2,
+              duration_tracked_ms: trackedMs,
+              total_duration_ms: totalDurationMs,
+            },
           },
-        },
-      ]);
+        ]);
+      } finally {
+        this.heartbeatInFlight = false;
+      }
     }, 60000);
   }
 
@@ -157,8 +304,14 @@ export class TelemetryService {
       this.heartbeatTimer = null;
     }
 
-    const durationMs = this.streamStartTime ? Date.now() - this.streamStartTime : 0;
+    if (!this.isActive && !this.streamStartTime) {
+      return;
+    }
+
+    const durationMs = this.streamStartTime ? Math.max(0, Date.now() - this.streamStartTime) : 0;
+    this.isActive = false;
     this.streamStartTime = null;
+    this.lastHeartbeatTime = null;
 
     await this.postScienceEvents([
       {
@@ -171,5 +324,19 @@ export class TelemetryService {
         },
       },
     ]);
+  }
+
+  async destroy(guildId, channelId) {
+    if (this.isDestroyed) return;
+    if (this.isActive && guildId && channelId) {
+      try {
+        await this.onStreamEnded(guildId, channelId);
+      } catch {}
+    }
+    this.isDestroyed = true;
+    if (this.heartbeatTimer) {
+      clearInterval(this.heartbeatTimer);
+      this.heartbeatTimer = null;
+    }
   }
 }
