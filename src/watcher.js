@@ -246,7 +246,11 @@ export class WatcherManager {
   watchStream(streamKey) {
     if (!this.isRunning) return;
 
-    if (!this.streamer.voiceConnection || !this.streamer.voiceConnection.status?.started) {
+    // التحقق المباشر من وجود البوت في الروم الصوتي دون الاعتماد على status.started غير الموجودة في v7
+    const currentVoiceChannelId = this.client.guilds.cache.get(this.guildId)?.members?.me?.voice?.channelId;
+    const inVoice = Boolean(currentVoiceChannelId === this.channelId || this.streamer.voiceConnection);
+
+    if (!inVoice) {
       this.dashboard?.addLog("Viewer not in voice yet, deferring stream watch...", "warn");
       return;
     }
@@ -254,6 +258,7 @@ export class WatcherManager {
     if (this.activeSessions.has(streamKey) && this.activeSessions.get(streamKey).isReady) {
       return;
     }
+
     this.client.ws.broadcast({
       op: 20,
       d: {
