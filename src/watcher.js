@@ -178,14 +178,18 @@ export class StreamWatchSession {
     }
   }
 
-  initDaveSession(version) {
+initDaveSession(version) {
     if (!daveyModule?.DAVESession || !version) return;
     try {
       this.daveVersion = version;
-      this.daveSession = new daveyModule.DAVESession(version, this.userId, this.channelId);
+      let groupId = this.channelId;
+      if (this.rtcServerId && /^\d+$/.test(String(this.rtcServerId))) {
+        groupId = (BigInt(this.rtcServerId) - 1n).toString();
+      }
+      this.daveSession = new daveyModule.DAVESession(version, this.userId, groupId);
       const keyPkg = this.daveSession.getSerializedKeyPackage();
       this.sendBinary(VoiceOpCodes.MLS_KEY_PACKAGE, keyPkg);
-      this.logger(`Viewer DAVE v${version} initialized & MLS key package sent.`);
+      this.logger(`Viewer DAVE v${version} initialized (groupId: ${groupId}) & MLS key package sent.`);
     } catch (err) {
       this.logger(`Viewer DAVE init error: ${err.message}`);
     }
