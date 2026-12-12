@@ -19,16 +19,17 @@ export async function ensureDummyMedia() {
     fs.mkdirSync(assetsDir, { recursive: true });
   }
 
-  const outputPath = path.join(assetsDir, "dummy_stream.mp4");
+  const durationSeconds = Math.max(60, Number.parseInt(process.env.DUMMY_MEDIA_SECONDS || "600", 10) || 600);
+  const outputPath = path.join(assetsDir, "dummy_stream_10m.mp4");
 
   if (fs.existsSync(outputPath)) {
     const stat = fs.statSync(outputPath);
-    if (stat.size > 10000) {
+    if (stat.size > 500000) {
       return outputPath;
     }
   }
 
-  console.log("[MEDIA] Generating synthetic stream dummy video with silent audio...");
+  console.log(`[MEDIA] Generating ${durationSeconds}s synthetic test video with silent audio...`);
 
   const ffmpegArgs = [
     "-y",
@@ -40,10 +41,12 @@ export async function ensureDummyMedia() {
     "-pix_fmt", "yuv420p",
     "-preset", "ultrafast",
     "-tune", "zerolatency",
-    "-b:v", "150k",
+    "-g", "20",
+    "-keyint_min", "20",
+    "-b:v", "120k",
     "-c:a", "aac",
     "-b:a", "32k",
-    "-t", "10",
+    "-t", String(durationSeconds),
     outputPath,
   ];
 
@@ -66,7 +69,7 @@ export async function ensureStreamPreviewImage(videoPath) {
     }
 
     const previewPath = path.join(assetsDir, "preview.jpg");
-    const sourceVideo = videoPath || path.join(assetsDir, "dummy_stream.mp4");
+    const sourceVideo = videoPath || path.join(assetsDir, "dummy_stream_10m.mp4");
 
     if (!fs.existsSync(previewPath) || fs.statSync(previewPath).size < 500) {
       if (!fs.existsSync(sourceVideo)) {
