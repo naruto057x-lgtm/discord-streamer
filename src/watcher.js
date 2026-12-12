@@ -623,6 +623,7 @@ export class WatcherManager {
     this.pendingData = new Map();
     this.lastWatchAttempt = new Map();
     this.failureCounts = new Map();
+    this.blockedUntil = new Map();
     this.retryTimers = new Map();
     this.resettingStreams = new Set();
     this.sessionId = null;
@@ -706,6 +707,7 @@ export class WatcherManager {
       } catch {}
       await this.streamer.joinVoice(this.guildId, this.channelId);
       this.sessionId = this.streamer.voiceConnection?.session_id || this.sessionId;
+      this.blockedUntil.clear();
       this.dashboard?.setViewerStatus("In channel");
       this.log("Viewer joined voice channel successfully!");
     } catch (err) {
@@ -754,6 +756,7 @@ export class WatcherManager {
       logger: (msg) => this.log(msg),
       onReady: (key) => {
         this.failureCounts.set(key, 0);
+        this.blockedUntil.delete(key);
         this.log(`Actively WATCHING stream of ${key}! (UDP + DAVE + Sink Wants verified)`);
         this.updateDashboardStatus();
       },
@@ -765,7 +768,11 @@ export class WatcherManager {
         if (!this.isRunning) return;
 
         if (closeCode === 4014 || closeCode === 4017) {
-          this.log(`Non-recoverable close (${closeCode}) on ${key}. Not looping watch immediately.`);
+          const cooldownMs = closeCode === 4017 ? 5 * 60 * 1000 : 60 * 1000;
+          this.blockedUntil.set(key, Date.now() + cooldownMs);
+          this.log(
+            `Non-recoverable close (${closeCode}) on ${key}. Pausing watch retries for ${cooldownMs / 1000}s (check if viewer account was disconnected or disabled).`
+          );
           return;
         }
 
@@ -806,6 +813,16 @@ export class WatcherManager {
 
   watchStream(streamKey) {
     if (!this.isRunning || this.isJoiningVoice) return;
+
+    const blockedUntil = this.blockedUntil.get(streamKey) || 0;
+    if (Date.now() < blockedUntil) {
+      return;
+    }
+
+    const shardStatus = this.client.ws?.status;
+    if (shardStatus !== undefined && shardStatus !== 0) {
+      return;
+    }
 
     const currentVoiceChannelId = this.client.guilds.cache.get(this.guildId)?.members?.me?.voice?.channelId;
     const inVoice = Boolean(currentVoiceChannelId === this.channelId || this.streamer.voiceConnection);
@@ -855,6 +872,7 @@ export class WatcherManager {
     this.pendingData.delete(streamKey);
     this.lastWatchAttempt.delete(streamKey);
     this.failureCounts.delete(streamKey);
+    this.blockedUntil.delete(streamKey);
     this.resettingStreams.delete(streamKey);
     this.updateDashboardStatus();
   }
@@ -887,6 +905,7 @@ export class WatcherManager {
     this.pendingData.clear();
     this.lastWatchAttempt.clear();
     this.failureCounts.clear();
+    this.blockedUntil.clear();
     this.resettingStreams.clear();
     try {
       this.streamer?.leaveVoice();
