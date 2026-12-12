@@ -115,6 +115,7 @@ export class TelemetryService {
     this.analyticsToken = null;
     this.lastInitAttemptAt = 0;
     this.initCooldownMs = 15 * 60 * 1000;
+    this.loggedFirstScienceSuccess = false;
 
     this.streamStartTime = null;
     this.lastHeartbeatTime = null;
@@ -164,11 +165,17 @@ export class TelemetryService {
         const data = await res.json();
         if (data?.analytics_token) {
           this.analyticsToken = data.analytics_token;
+          this.logger?.(`[TELEMETRY] Analytics token acquired for ${this.user?.username || "streamer"}.`, "success");
           return true;
         }
+        this.logger?.(`[TELEMETRY] /users/@me returned 200 without analytics_token.`, "warn");
+        return false;
       }
+
+      this.logger?.(`[TELEMETRY] Failed to get analytics_token (HTTP ${res.status}).`, "warn");
       return false;
-    } catch {
+    } catch (err) {
+      this.logger?.(`[TELEMETRY] Analytics init request error: ${err.message}`, "warn");
       return false;
     }
   }
@@ -223,12 +230,29 @@ export class TelemetryService {
         10000
       );
 
+      if (res.status === 204 || res.ok) {
+        if (!this.loggedFirstScienceSuccess) {
+          this.loggedFirstScienceSuccess = true;
+          this.logger?.(
+            `[TELEMETRY] Discord accepted /api/v9/science (HTTP ${res.status}) for ${this.user?.username || "streamer"}.`,
+            "success"
+          );
+        }
+        return true;
+      }
+
+      this.logger?.(
+        `[TELEMETRY] /api/v9/science rejected (HTTP ${res.status}) for ${this.user?.username || "streamer"}.`,
+        "warn"
+      );
+
       if (res.status === 401 || res.status === 403) {
         this.analyticsToken = null;
       }
 
-      return res.status === 204 || res.ok;
-    } catch {
+      return false;
+    } catch (err) {
+      this.logger?.(`[TELEMETRY] /api/v9/science error: ${err.message}`, "warn");
       return false;
     }
   }
