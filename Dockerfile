@@ -17,4 +17,6 @@ COPY . .
 
 RUN node -e "import('./src/media.js').then(async (m) => { const p = await m.ensureDummyMedia(); await m.ensureStreamPreviewImage(p); })"
 
+ENV NODE_OPTIONS="--max-old-space-size=320"
+
 CMD ["node", "src/index.js"]
