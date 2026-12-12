@@ -103,7 +103,20 @@ function performUdpDiscovery(ip, port, ssrc, timeoutMs = 3000) {
 }
 
 export class StreamWatchSession {
-  constructor({ streamKey, channelId, streamerId, endpoint, token, rtcServerId, userId, sessionId, onReady, onClose, logger }) {
+  constructor({
+    streamKey,
+    channelId,
+    streamerId,
+    endpoint,
+    token,
+    rtcServerId,
+    userId,
+    sessionId,
+    userAgent,
+    onReady,
+    onClose,
+    logger,
+  }) {
     this.streamKey = streamKey;
     this.channelId = String(channelId);
     this.streamerId = streamerId ? String(streamerId) : null;
@@ -112,6 +125,7 @@ export class StreamWatchSession {
     this.rtcServerId = String(rtcServerId);
     this.userId = String(userId);
     this.sessionId = sessionId;
+    this.userAgent = userAgent || null;
     this.onReady = onReady;
     this.onClose = onClose;
     this.logger = logger || console.log;
@@ -159,7 +173,14 @@ export class StreamWatchSession {
       const wsUrl = `wss://${cleanEndpoint}/?v=8`;
       this.logger(`${asResume ? "Resuming" : "Connecting"} Viewer RTC WebSocket to ${wsUrl}...`);
 
-      const ws = new WebSocket(wsUrl);
+      const wsOptions = {
+        headers: {
+          Origin: "https://discord.com",
+          ...(this.userAgent ? { "User-Agent": this.userAgent } : {}),
+        },
+      };
+
+      const ws = new WebSocket(wsUrl, wsOptions);
       this.ws = ws;
       this.isResuming = asResume;
 
@@ -612,11 +633,12 @@ export class StreamWatchSession {
 }
 
 export class WatcherManager {
-  constructor(client, guildId, channelId, dashboard) {
+  constructor(client, guildId, channelId, dashboard, userAgent = null) {
     this.client = client;
     this.guildId = guildId;
     this.channelId = channelId;
     this.dashboard = dashboard;
+    this.userAgent = userAgent;
 
     this.streamer = new Streamer(client);
     this.activeSessions = new Map();
@@ -625,6 +647,7 @@ export class WatcherManager {
     this.failureCounts = new Map();
     this.blockedUntil = new Map();
     this.retryTimers = new Map();
+    this.pendingWatchTimers = new Map();
     this.resettingStreams = new Set();
     this.sessionId = null;
     this.isRunning = false;
@@ -719,6 +742,29 @@ export class WatcherManager {
     }
   }
 
+  leaveVoiceQuietly() {
+    for (const timer of this.pendingWatchTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.pendingWatchTimers.clear();
+    for (const timer of this.retryTimers.values()) {
+      clearTimeout(timer);
+    }
+    this.retryTimers.clear();
+    for (const session of this.activeSessions.values()) {
+      session.stop();
+    }
+    this.activeSessions.clear();
+    this.pendingData.clear();
+    this.lastWatchAttempt.clear();
+    this.failureCounts.clear();
+    this.resettingStreams.clear();
+    try {
+      this.streamer?.leaveVoice();
+    } catch {}
+    this.dashboard?.setViewerStatus("Resting");
+  }
+
   checkAndConnectSession(streamKey) {
     if (!this.isRunning) return;
     const data = this.pendingData.get(streamKey);
@@ -753,6 +799,7 @@ export class WatcherManager {
       rtcServerId,
       userId: this.client.user.id,
       sessionId,
+      userAgent: this.userAgent || this.client.options?.http?.headers?.["User-Agent"] || null,
       logger: (msg) => this.log(msg),
       onReady: (key) => {
         this.failureCounts.set(key, 0);
@@ -832,14 +879,30 @@ export class WatcherManager {
       return;
     }
 
-    if (this.activeSessions.has(streamKey) || this.resettingStreams.has(streamKey)) {
+    if (
+      this.activeSessions.has(streamKey) ||
+      this.resettingStreams.has(streamKey) ||
+      this.pendingWatchTimers.has(streamKey)
+    ) {
       return;
     }
 
     const lastAttempt = this.lastWatchAttempt.get(streamKey) || 0;
     const isOwnStream = this.client.user && streamKey.endsWith(`:${this.client.user.id}`);
 
-    if (lastAttempt > 0 && Date.now() - lastAttempt >= 8000 && !isOwnStream) {
+    if (lastAttempt === 0) {
+      const humanReactionDelayMs = Math.floor(1500 + Math.random() * 3000);
+      this.log(`Waiting ${(humanReactionDelayMs / 1000).toFixed(1)}s before watching ${streamKey}...`);
+      const timer = setTimeout(() => {
+        this.pendingWatchTimers.delete(streamKey);
+        if (!this.isRunning || this.activeSessions.has(streamKey)) return;
+        this.sendWatchOp20(streamKey);
+      }, humanReactionDelayMs);
+      this.pendingWatchTimers.set(streamKey, timer);
+      return;
+    }
+
+    if (Date.now() - lastAttempt >= 8000 && !isOwnStream) {
       this.resettingStreams.add(streamKey);
       this.log(`Resetting stale stream watch (op 19 -> op 20) for ${streamKey}...`);
       this.sendGatewayPayload({
@@ -860,6 +923,10 @@ export class WatcherManager {
   }
 
   stopSession(streamKey) {
+    if (this.pendingWatchTimers.has(streamKey)) {
+      clearTimeout(this.pendingWatchTimers.get(streamKey));
+      this.pendingWatchTimers.delete(streamKey);
+    }
     if (this.retryTimers.has(streamKey)) {
       clearTimeout(this.retryTimers.get(streamKey));
       this.retryTimers.delete(streamKey);
@@ -894,21 +961,7 @@ export class WatcherManager {
 
   stop() {
     this.isRunning = false;
-    for (const timer of this.retryTimers.values()) {
-      clearTimeout(timer);
-    }
-    this.retryTimers.clear();
-    for (const session of this.activeSessions.values()) {
-      session.stop();
-    }
-    this.activeSessions.clear();
-    this.pendingData.clear();
-    this.lastWatchAttempt.clear();
-    this.failureCounts.clear();
+    this.leaveVoiceQuietly();
     this.blockedUntil.clear();
-    this.resettingStreams.clear();
-    try {
-      this.streamer?.leaveVoice();
-    } catch {}
   }
 }
