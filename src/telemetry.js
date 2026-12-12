@@ -1,12 +1,15 @@
 import crypto from "crypto";
 
-const FALLBACK_USER_AGENT =
+export const DESKTOP_USER_AGENT =
   "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 " +
   "(KHTML, like Gecko) discord/1.0.9253 Chrome/148.0.7778.280 " +
   "Electron/42.7.1 Safari/537.36";
 
+const FALLBACK_BUILD_NUMBER = 594031;
+
 let cachedImpitClient = null;
 let impitChecked = false;
+let cachedBuildNumber = null;
 
 async function getHttpFetch() {
   if (!impitChecked) {
@@ -36,7 +39,78 @@ async function fetchWithTimeout(url, init, timeoutMs = 10000) {
   }
 }
 
-export function buildDiscordClientIdentity(client) {
+export async function fetchLiveDiscordBuildNumber() {
+  if (cachedBuildNumber) return cachedBuildNumber;
+
+  const envBuild = Number.parseInt(process.env.CLIENT_BUILD_NUMBER || "", 10);
+  if (!Number.isNaN(envBuild) && envBuild > 100000) {
+    cachedBuildNumber = envBuild;
+    return cachedBuildNumber;
+  }
+
+  try {
+    const res = await fetchWithTimeout(
+      "https://discord.com/login",
+      {
+        headers: {
+          "user-agent": DESKTOP_USER_AGENT,
+          accept: "text/html,application/xhtml+xml",
+        },
+      },
+      6000
+    );
+
+    if (res.ok) {
+      const html = await res.text();
+      const assets = [...html.matchAll(/\/assets\/([a-zA-Z0-9._-]+\.js)/g)].map((m) => m[1]);
+      const candidates = assets.slice(-4).reverse();
+
+      for (const asset of candidates) {
+        try {
+          const jsRes = await fetchWithTimeout(
+            `https://discord.com/assets/${asset}`,
+            { headers: { "user-agent": DESKTOP_USER_AGENT } },
+            6000
+          );
+          if (!jsRes.ok) continue;
+          const body = await jsRes.text();
+          const match =
+            body.match(/["']buildNumber["']\s*,\s*["'](\d{6,7})["']/) ||
+            body.match(/build_number\s*:\s*["']?(\d{6,7})["']?/);
+          if (match) {
+            cachedBuildNumber = Number.parseInt(match[1], 10);
+            return cachedBuildNumber;
+          }
+        } catch {}
+      }
+    }
+  } catch {}
+
+  cachedBuildNumber = FALLBACK_BUILD_NUMBER;
+  return cachedBuildNumber;
+}
+
+export function buildDesktopWsProperties(buildNumber = FALLBACK_BUILD_NUMBER) {
+  return {
+    os: "Windows",
+    browser: "Discord Client",
+    release_channel: "stable",
+    client_version: "1.0.9253",
+    os_version: "10.0.26200",
+    os_arch: "x64",
+    app_arch: "x64",
+    system_locale: "en-US",
+    has_client_mods: false,
+    browser_user_agent: DESKTOP_USER_AGENT,
+    browser_version: "42.7.1",
+    os_sdk_version: "26200",
+    client_build_number: buildNumber,
+    native_build_number: 88414,
+    client_event_source: null,
+  };
+}
+
+export function buildDiscordClientIdentity(client, overrideBuildNumber = null) {
   const wsProps = client?.options?.ws?.properties || {};
   const httpHeaders = client?.options?.http?.headers || {};
 
@@ -44,7 +118,10 @@ export function buildDiscordClientIdentity(client) {
     wsProps.browser_user_agent ||
     httpHeaders["User-Agent"] ||
     httpHeaders["user-agent"] ||
-    FALLBACK_USER_AGENT;
+    DESKTOP_USER_AGENT;
+
+  const buildNumber =
+    overrideBuildNumber || wsProps.client_build_number || cachedBuildNumber || FALLBACK_BUILD_NUMBER;
 
   const props = {
     os: wsProps.os || "Windows",
@@ -59,7 +136,7 @@ export function buildDiscordClientIdentity(client) {
     browser_user_agent: userAgent,
     browser_version: wsProps.browser_version || "42.7.1",
     os_sdk_version: wsProps.os_sdk_version || "26200",
-    client_build_number: wsProps.client_build_number || 594031,
+    client_build_number: buildNumber,
     native_build_number: wsProps.native_build_number || 88414,
     client_event_source: wsProps.client_event_source ?? null,
     client_app_state: "focused",
