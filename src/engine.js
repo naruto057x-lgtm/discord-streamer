@@ -17,8 +17,13 @@ function createSelfbotClient() {
 
   if (typeof Options?.cacheWithLimits === "function") {
     clientOptions.makeCache = Options.cacheWithLimits({
-      MessageManager: 10,
-      ThreadManager: 10,
+      MessageManager: 5,
+      ThreadManager: 5,
+      PresenceManager: 0,
+      ReactionManager: 0,
+      GuildBanManager: 0,
+      GuildInviteManager: 0,
+      StageInstanceManager: 0,
     });
   }
 
@@ -45,6 +50,26 @@ function createSelfbotClient() {
   }
 
   return new Client(clientOptions);
+}
+
+function sweepClientCaches(client) {
+  try {
+    if (!client?.guilds?.cache) return;
+    for (const guild of client.guilds.cache.values()) {
+      guild.presences?.cache?.clear?.();
+      guild.stageInstances?.cache?.clear?.();
+      if (guild.channels?.cache) {
+        for (const channel of guild.channels.cache.values()) {
+          channel.messages?.cache?.clear?.();
+        }
+      }
+    }
+    if (client.channels?.cache) {
+      for (const channel of client.channels.cache.values()) {
+        channel.messages?.cache?.clear?.();
+      }
+    }
+  } catch {}
 }
 
 export class StreamEngine {
@@ -92,6 +117,8 @@ export class StreamEngine {
         isStartingBroadcast: false,
         isOnBreak: false,
         streamConfirmedByDiscord: false,
+        lastViewerCount: 0,
+        lastStreamPaused: false,
         broadcastEpoch: 0,
         failureCount: 0,
         lastViewerSignature: "",
@@ -112,6 +139,8 @@ export class StreamEngine {
     this.viewerReconnectTimer = null;
     this.statsSaveTimer = null;
     this.streamWatchdogTimer = null;
+    this.memorySweepTimer = null;
+    this.lastMemoryLogAt = 0;
     this.dummyVideoPath = null;
     this.previewDataUrl = null;
 
@@ -158,7 +187,8 @@ export class StreamEngine {
     this.tickRemainderMs -= wholeSeconds * 1000;
 
     for (const streamer of this.streamers) {
-      if (streamer.isStreaming && streamer.streamConfirmedByDiscord && !streamer.isOnBreak && streamer.stats) {
+      const hasLiveViewer = streamer.lastViewerCount > 0 && !streamer.lastStreamPaused;
+      if (streamer.isStreaming && streamer.streamConfirmedByDiscord && !streamer.isOnBreak && hasLiveViewer && streamer.stats) {
         streamer.stats.totalSeconds += wholeSeconds;
         streamer.sessionFarmedSeconds += wholeSeconds;
       }
@@ -222,6 +252,25 @@ export class StreamEngine {
     }
   }
 
+  attachGatewayDiagnostics(client, label) {
+    client.on("shardDisconnect", (event, shardId) => {
+      const code = event?.code ?? "unknown";
+      const reason = event?.reason || "none";
+      this.log(`[${label}] Gateway shard ${shardId} disconnected (code: ${code}, reason: ${reason})`, "warn");
+      if (code === 4004) {
+        this.log(`[${label}] FATAL: Token rejected/disabled by Discord (code 4004)!`, "error");
+      }
+    });
+
+    client.on("invalidated", () => {
+      this.log(`[${label}] Gateway session INVALIDATED by Discord (account/token may need verification or replacement)!`, "error");
+    });
+
+    client.on("error", (err) => {
+      this.log(`[${label}] Client error: ${err?.message || err}`, "error");
+    });
+  }
+
   async start() {
     this.isRunning = true;
     this.lastTickAt = Date.now();
@@ -248,6 +297,8 @@ export class StreamEngine {
     }
 
     for (const streamer of this.streamers) {
+      this.attachGatewayDiagnostics(streamer.client, `STREAMER ${streamer.index}`);
+
       streamer.client.on("raw", (packet) => {
         if (!this.isRunning || !streamer.id) return;
 
@@ -260,6 +311,7 @@ export class StreamEngine {
             }
             streamer.failureCount = 0;
             streamer.streamConfirmedByDiscord = true;
+            streamer.lastStreamPaused = Boolean(packet.d?.paused);
             streamer.lastViewerSignature = "";
             streamer.status = "LIVE (Verified by Discord)";
             this.log(`Discord CONFIRMED Go-Live stream created for ${streamer.user.username}!`, "success");
@@ -287,12 +339,14 @@ export class StreamEngine {
           if (this.matchesStreamerKey(streamKey, streamer.id)) {
             const viewers = Array.isArray(packet.d?.viewer_ids) ? packet.d.viewer_ids : [];
             const paused = Boolean(packet.d?.paused);
+            streamer.lastViewerCount = viewers.length;
+            streamer.lastStreamPaused = paused;
             const sig = `${viewers.join(",")}|${paused}`;
             if (sig !== streamer.lastViewerSignature) {
               streamer.lastViewerSignature = sig;
               this.log(
                 `[STREAMER] Discord STREAM_UPDATE -> viewers: ${viewers.length} [${viewers.join(", ") || "none"}], paused: ${paused}`,
-                viewers.length > 0 && !paused ? "success" : "info"
+                viewers.length > 0 && !paused ? "success" : "warn"
               );
             }
             if (paused) {
@@ -313,6 +367,8 @@ export class StreamEngine {
           if (this.matchesStreamerKey(streamKey, streamer.id)) {
             const wasConfirmed = streamer.streamConfirmedByDiscord;
             streamer.streamConfirmedByDiscord = false;
+            streamer.lastViewerCount = 0;
+            streamer.lastStreamPaused = false;
             streamer.lastViewerSignature = "";
             if (streamer.previewRefreshTimer) {
               clearInterval(streamer.previewRefreshTimer);
@@ -389,12 +445,15 @@ export class StreamEngine {
           streamer.status = "Rejoining...";
           streamer.isStreaming = false;
           streamer.streamConfirmedByDiscord = false;
+          streamer.lastViewerCount = 0;
           if (streamer.streamCancelController) streamer.streamCancelController.abort();
           this.scheduleStreamerReconnect(streamer, 5000);
           this.syncDashboardStreamers();
         }
       });
     }
+
+    this.attachGatewayDiagnostics(this.viewerClient, "VIEWER");
 
     this.viewerClient.on("ready", async () => {
       this.config.viewerUser = this.viewerClient.user;
@@ -448,6 +507,24 @@ export class StreamEngine {
       }
     }, 10000);
 
+    this.memorySweepTimer = setInterval(() => {
+      if (!this.isRunning) return;
+      for (const s of this.streamers) {
+        sweepClientCaches(s.client);
+      }
+      sweepClientCaches(this.viewerClient);
+
+      const now = Date.now();
+      if (now - this.lastMemoryLogAt >= 5 * 60 * 1000) {
+        this.lastMemoryLogAt = now;
+        const mem = process.memoryUsage();
+        const heapMb = (mem.heapUsed / 1024 / 1024).toFixed(1);
+        const heapTotalMb = (mem.heapTotal / 1024 / 1024).toFixed(1);
+        const rssMb = (mem.rss / 1024 / 1024).toFixed(1);
+        this.log(`[MEMORY] Heap: ${heapMb}/${heapTotalMb} MB | RSS: ${rssMb} MB`, "info");
+      }
+    }, 2 * 60 * 1000);
+
     const loginPromises = [
       ...this.streamers.map((s) =>
         s.client.login(s.token).catch((err) => {
@@ -466,6 +543,7 @@ export class StreamEngine {
     if (!this.isRunning || streamer.isOnBreak || streamer.isStartingBroadcast) return;
     streamer.isStreaming = false;
     streamer.streamConfirmedByDiscord = false;
+    streamer.lastViewerCount = 0;
 
     if (streamer.reconnectTimer) {
       return;
@@ -599,6 +677,7 @@ export class StreamEngine {
           streamer.isOnBreak = true;
           streamer.isStreaming = false;
           streamer.streamConfirmedByDiscord = false;
+          streamer.lastViewerCount = 0;
           streamer.status = `Break (${this.breakMinutes}m)...`;
           this.clearStreamerTimers(streamer);
           this.syncDashboardStreamers();
@@ -639,6 +718,7 @@ export class StreamEngine {
       this.clearStreamerTimers(streamer);
       streamer.isStreaming = false;
       streamer.streamConfirmedByDiscord = false;
+      streamer.lastViewerCount = 0;
 
       if (streamer.telemetry) {
         streamer.telemetry.onStreamEnded(GUILD_ID, CHANNEL_ID).catch(() => {});
@@ -653,6 +733,7 @@ export class StreamEngine {
       streamer.isStartingBroadcast = false;
       streamer.isStreaming = false;
       streamer.streamConfirmedByDiscord = false;
+      streamer.lastViewerCount = 0;
 
       if (streamer.telemetry) {
         streamer.telemetry.onStreamEnded(GUILD_ID, CHANNEL_ID).catch(() => {});
@@ -711,6 +792,7 @@ export class StreamEngine {
     if (this.viewerReconnectTimer) clearTimeout(this.viewerReconnectTimer);
     if (this.statsSaveTimer) clearInterval(this.statsSaveTimer);
     if (this.streamWatchdogTimer) clearInterval(this.streamWatchdogTimer);
+    if (this.memorySweepTimer) clearInterval(this.memorySweepTimer);
 
     if (this.statsData) saveStats(this.statsData);
     this.viewerManager.stop();
@@ -718,6 +800,7 @@ export class StreamEngine {
     const cleanupTasks = this.streamers.map(async (streamer) => {
       streamer.isStreaming = false;
       streamer.streamConfirmedByDiscord = false;
+      streamer.lastViewerCount = 0;
       if (streamer.reconnectTimer) clearTimeout(streamer.reconnectTimer);
       this.clearStreamerTimers(streamer);
 
