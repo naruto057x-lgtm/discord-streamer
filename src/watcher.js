@@ -1,3 +1,4 @@
+import crypto from "crypto";
 import dgram from "dgram";
 import WebSocket from "ws";
 import { Streamer } from "@dank074/discord-video-stream";
@@ -22,6 +23,7 @@ const VoiceOpCodes = {
   HELLO: 8,
   RESUMED: 9,
   CLIENTS_CONNECT: 11,
+  VIDEO: 12,
   CLIENT_DISCONNECT: 13,
   MEDIA_SINK_WANTS: 15,
   DAVE_PREPARE_TRANSITION: 21,
@@ -40,7 +42,28 @@ const VoiceOpCodes = {
 const NON_RESUMABLE_CLOSE_CODES = new Set([4004, 4006, 4011, 4014, 4017, 4021, 4022]);
 const RESUMABLE_CLOSE_CODES = new Set([1000, 1001, 1005, 1006, 4009, 4015]);
 
-function performUdpDiscovery(ip, port, ssrc, timeoutMs = 3000) {
+const VIEWER_CODECS = [
+  { name: "opus", type: "audio", priority: 1000, payload_type: 120, encode: false, decode: true },
+  { name: "H264", type: "video", priority: 1000, payload_type: 103, rtx_payload_type: 104, encode: false, decode: true },
+  { name: "AV1", type: "video", priority: 2000, payload_type: 101, rtx_payload_type: 102, encode: false, decode: true },
+  { name: "H265", type: "video", priority: 3000, payload_type: 105, rtx_payload_type: 106, encode: false, decode: true },
+  { name: "VP8", type: "video", priority: 4000, payload_type: 107, rtx_payload_type: 108, encode: false, decode: true },
+  { name: "VP9", type: "video", priority: 5000, payload_type: 109, rtx_payload_type: 110, encode: false, decode: true },
+];
+
+function withTimeout(promise, timeoutMs, message) {
+  let timer = null;
+  return Promise.race([
+    promise,
+    new Promise((_, reject) => {
+      timer = setTimeout(() => reject(new Error(message)), timeoutMs);
+    }),
+  ]).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function performUdpDiscovery(ip, port, ssrc, timeoutMs = 4000) {
   return new Promise((resolve, reject) => {
     const socket = dgram.createSocket("udp4");
     let settled = false;
@@ -54,7 +77,7 @@ function performUdpDiscovery(ip, port, ssrc, timeoutMs = 3000) {
       reject(new Error("UDP IP discovery timed out"));
     }, timeoutMs);
 
-    socket.on("error", (err) => {
+    const onError = (err) => {
       if (settled) return;
       settled = true;
       clearTimeout(timer);
@@ -62,9 +85,9 @@ function performUdpDiscovery(ip, port, ssrc, timeoutMs = 3000) {
         socket.close();
       } catch {}
       reject(err);
-    });
+    };
 
-    socket.on("message", (msg) => {
+    const onMessage = (msg) => {
       if (settled || msg.length < 74) return;
       const type = msg.readUInt16BE(0);
       if (type !== 2) return;
@@ -77,12 +100,15 @@ function performUdpDiscovery(ip, port, ssrc, timeoutMs = 3000) {
       const externalIp = msg.subarray(8, endIdx).toString("ascii");
       const externalPort = msg.readUInt16BE(72);
 
-      socket.removeAllListeners("message");
-      socket.on("message", () => {});
+      socket.removeListener("message", onMessage);
+      socket.removeListener("error", onError);
       socket.on("error", () => {});
 
       resolve({ socket, externalIp, externalPort });
-    });
+    };
+
+    socket.on("error", onError);
+    socket.on("message", onMessage);
 
     const req = Buffer.alloc(74);
     req.writeUInt16BE(1, 0);
@@ -106,6 +132,7 @@ export class StreamWatchSession {
   constructor({
     streamKey,
     channelId,
+    rtcChannelId,
     streamerId,
     endpoint,
     token,
@@ -119,6 +146,7 @@ export class StreamWatchSession {
   }) {
     this.streamKey = streamKey;
     this.channelId = String(channelId);
+    this.rtcChannelId = rtcChannelId ? String(rtcChannelId) : null;
     this.streamerId = streamerId ? String(streamerId) : null;
     this.endpoint = endpoint;
     this.token = token;
@@ -130,12 +158,43 @@ export class StreamWatchSession {
     this.onClose = onClose;
     this.logger = logger || console.log;
 
+    this.rtcConnectionId = crypto.randomUUID();
+    this.mediaSessionId = null;
+    this.localSsrc = 0;
+    this.transportMode = null;
+    this.secretKey = null;
+    this.outgoingNonce = 1;
+    this.nonceBuf = Buffer.alloc(12);
+
     this.ws = null;
     this.udpSocket = null;
     this.remoteUdpIp = null;
     this.remoteUdpPort = null;
     this.udpKeepaliveTimer = null;
+    this.rtcpTimer = null;
+    this.statsLogTimer = null;
     this.udpKeepaliveSeq = 1;
+    this.lastUdpPingSentAt = new Map();
+    this.lastUdpRttMs = null;
+
+    this.streamerAudioSsrc = null;
+    this.streamerVideoSsrc = null;
+    this.streamerRtxSsrc = null;
+
+    this.rxVideoPackets = 0;
+    this.rxAudioPackets = 0;
+    this.rxOtherPackets = 0;
+    this.rxBytes = 0;
+    this.rxDaveMarkers = 0;
+    this.rxRtcpSr = 0;
+    this.txRtcpRr = 0;
+    this.decryptErrors = 0;
+    this.intervalVideoPackets = 0;
+    this.intervalAudioPackets = 0;
+    this.intervalBytes = 0;
+    this.ssrcStats = new Map();
+    this.lastSrBySsrc = new Map();
+    this.lastPliSentAt = 0;
 
     this.heartbeatTimer = null;
     this.handshakeTimer = null;
@@ -170,8 +229,9 @@ export class StreamWatchSession {
 
     try {
       const cleanEndpoint = this.endpoint.replace(":443", "");
-      const wsUrl = `wss://${cleanEndpoint}/?v=8`;
-      this.logger(`${asResume ? "Resuming" : "Connecting"} Viewer RTC WebSocket to ${wsUrl}...`);
+      const gwVersion = this.rtcChannelId ? 9 : 8;
+      const wsUrl = `wss://${cleanEndpoint}/?v=${gwVersion}`;
+      this.logger(`${asResume ? "Resuming" : "Connecting"} Viewer RTC WebSocket (v${gwVersion}) to ${wsUrl}...`);
 
       const wsOptions = {
         headers: {
@@ -281,34 +341,335 @@ export class StreamWatchSession {
   }
 
   sendMediaSinkWants() {
+    const wants = { any: 100 };
+    if (this.streamerVideoSsrc) {
+      wants[String(this.streamerVideoSsrc)] = 100;
+    }
     this.send({
       op: VoiceOpCodes.MEDIA_SINK_WANTS,
-      d: { any: 100 },
+      d: wants,
     });
   }
 
-  startUdpKeepalive() {
+  attachUdpMediaHandler(socket) {
+    socket.on("message", (msg) => {
+      if (this.isClosed || this.udpSocket !== socket || msg.length < 8) return;
+
+      if (msg.length === 8) {
+        const magic = msg.readUInt32BE(0);
+        if (magic === 0x1337f00d) {
+          const seq = msg.readUInt32BE(4);
+          const sentAt = this.lastUdpPingSentAt.get(seq);
+          if (sentAt) {
+            this.lastUdpRttMs = Date.now() - sentAt;
+            this.lastUdpPingSentAt.delete(seq);
+          }
+        }
+        return;
+      }
+
+      if (msg.length < 12) return;
+      const version = (msg[0] >> 6) & 0x03;
+      if (version !== 2) return;
+
+      if (this.transportMode !== "aead_aes256_gcm_rtpsize" || !this.secretKey) {
+        return;
+      }
+
+      const ptByte = msg[1];
+      const isRtcp = ptByte >= 200 && ptByte <= 207;
+
+      if (isRtcp) {
+        if (msg.length < 8 + 16 + 4) return;
+        const plainRtcp = this.decryptAes256GcmRtpSize(msg, 8);
+        if (!plainRtcp) return;
+
+        if (ptByte === 200 && plainRtcp.length >= 20) {
+          this.rxRtcpSr += 1;
+          const senderSsrc = msg.readUInt32BE(4);
+          const ntpMsw = plainRtcp.readUInt32BE(0);
+          const ntpLsw = plainRtcp.readUInt32BE(4);
+          const lsr = (((ntpMsw & 0xffff) << 16) | ((ntpLsw >>> 16) & 0xffff)) >>> 0;
+          this.lastSrBySsrc.set(senderSsrc, {
+            lsr,
+            receivedAtMs: Date.now(),
+          });
+        }
+        return;
+      }
+
+      const first = msg[0];
+      const hasExt = Boolean((first >> 4) & 0x01);
+      const cc = first & 0x0f;
+      const extOffset = 12 + 4 * cc;
+      const headerSize = extOffset + (hasExt ? 4 : 0);
+      if (msg.length < headerSize + 16 + 4) return;
+
+      let payload = this.decryptAes256GcmRtpSize(msg, headerSize);
+      if (!payload) return;
+
+      if (first & 0x20) {
+        const padLen = payload[payload.length - 1];
+        if (padLen > 0 && padLen <= payload.length) {
+          payload = payload.subarray(0, payload.length - padLen);
+        }
+      }
+
+      if (hasExt && payload.length >= 4) {
+        const extWords = msg.readUInt16BE(extOffset + 2);
+        const extBytes = extWords * 4;
+        if (extBytes <= payload.length) {
+          payload = payload.subarray(extBytes);
+        }
+      }
+
+      const pt = ptByte & 0x7f;
+      const seq = msg.readUInt16BE(2);
+      const ts = msg.readUInt32BE(4);
+      const ssrc = msg.readUInt32BE(8);
+      const isVideo = pt !== 120 && ssrc !== this.streamerAudioSsrc;
+      const isAudio = pt === 120 || ssrc === this.streamerAudioSsrc;
+
+      this.rxBytes += msg.length;
+      this.intervalBytes += msg.length;
+
+      if (isAudio) {
+        this.rxAudioPackets += 1;
+        this.intervalAudioPackets += 1;
+      } else if (isVideo) {
+        this.rxVideoPackets += 1;
+        this.intervalVideoPackets += 1;
+        if (payload.length >= 2 && payload.readUInt16BE(payload.length - 2) === 0xfafa) {
+          this.rxDaveMarkers += 1;
+        }
+      } else {
+        this.rxOtherPackets += 1;
+      }
+
+      this.recordSsrcStats(ssrc, seq, ts, isVideo ? 90000 : 48000);
+    });
+  }
+
+  decryptAes256GcmRtpSize(pkt, headerSize) {
+    try {
+      this.nonceBuf.fill(0);
+      pkt.copy(this.nonceBuf, 0, pkt.length - 4);
+      const aad = pkt.subarray(0, headerSize);
+      const enc = pkt.subarray(headerSize, pkt.length - 20);
+      const tag = pkt.subarray(pkt.length - 20, pkt.length - 4);
+
+      const decipher = crypto.createDecipheriv("aes-256-gcm", this.secretKey, this.nonceBuf);
+      decipher.setAAD(aad);
+      decipher.setAuthTag(tag);
+      return Buffer.concat([decipher.update(enc), decipher.final()]);
+    } catch {
+      this.decryptErrors += 1;
+      return null;
+    }
+  }
+
+  sealAes256GcmRtpSize(aad, body) {
+    this.nonceBuf.fill(0);
+    this.nonceBuf.writeUInt32BE(this.outgoingNonce >>> 0, 0);
+    this.outgoingNonce = (this.outgoingNonce + 1) >>> 0;
+
+    const cipher = crypto.createCipheriv("aes-256-gcm", this.secretKey, this.nonceBuf);
+    cipher.setAAD(aad);
+    const enc = Buffer.concat([cipher.update(body), cipher.final()]);
+    const tag = cipher.getAuthTag();
+    return Buffer.concat([aad, enc, tag, this.nonceBuf.subarray(0, 4)]);
+  }
+
+  recordSsrcStats(ssrc, seq, rtpTimestamp, clockRate) {
+    const nowMs = Date.now();
+    let st = this.ssrcStats.get(ssrc);
+    if (!st) {
+      st = {
+        ssrc,
+        baseSeq: seq,
+        maxSeq: seq,
+        cycles: 0,
+        received: 1,
+        expectedPrior: 0,
+        receivedPrior: 0,
+        jitter: 0,
+        lastTransit: null,
+      };
+      this.ssrcStats.set(ssrc, st);
+      return;
+    }
+
+    st.received += 1;
+    const udelta = (seq - st.maxSeq) & 0xffff;
+    if (udelta < 3000) {
+      if (seq < st.maxSeq) {
+        st.cycles += 1;
+      }
+      st.maxSeq = seq;
+    } else if (udelta <= 65536 - 100) {
+      if (seq < st.maxSeq && st.maxSeq - seq > 32768) {
+        st.cycles += 1;
+        st.maxSeq = seq;
+      }
+    }
+
+    const arrivalRtp = Math.floor((nowMs / 1000) * clockRate);
+    const transit = arrivalRtp - rtpTimestamp;
+    if (st.lastTransit !== null) {
+      const d = Math.abs(transit - st.lastTransit);
+      st.jitter += (d - st.jitter) / 16;
+    }
+    st.lastTransit = transit;
+  }
+
+  sendRtcpReceiverReport() {
+    if (
+      this.isClosed ||
+      !this.udpSocket ||
+      !this.remoteUdpIp ||
+      !this.remoteUdpPort ||
+      this.transportMode !== "aead_aes256_gcm_rtpsize" ||
+      !this.secretKey
+    ) {
+      return;
+    }
+
+    try {
+      const entries = Array.from(this.ssrcStats.values()).slice(0, 31);
+      const rc = entries.length;
+      const aad = Buffer.alloc(8);
+      aad.writeUInt8((2 << 6) | (rc & 0x1f), 0);
+      aad.writeUInt8(201, 1);
+      aad.writeUInt16BE(1 + 6 * rc, 2);
+      aad.writeUInt32BE(this.localSsrc >>> 0, 4);
+
+      const body = Buffer.alloc(24 * rc);
+      const nowMs = Date.now();
+
+      for (let i = 0; i < rc; i++) {
+        const st = entries[i];
+        const off = i * 24;
+        const extMax = ((st.cycles << 16) | (st.maxSeq & 0xffff)) >>> 0;
+        const expected = Math.max(1, ((st.cycles << 16) + st.maxSeq - st.baseSeq + 1));
+        const cumLost = Math.max(-8388608, Math.min(8388607, expected - st.received));
+
+        const expInterval = expected - st.expectedPrior;
+        const recInterval = st.received - st.receivedPrior;
+        st.expectedPrior = expected;
+        st.receivedPrior = st.received;
+        const lostInterval = expInterval - recInterval;
+        const fracLost =
+          expInterval <= 0 || lostInterval <= 0
+            ? 0
+            : Math.min(255, Math.floor((lostInterval * 256) / expInterval));
+
+        const sr = this.lastSrBySsrc.get(st.ssrc);
+        const lsr = sr ? sr.lsr : 0;
+        const dlsr = sr ? Math.floor(((nowMs - sr.receivedAtMs) / 1000) * 65536) >>> 0 : 0;
+
+        body.writeUInt32BE(st.ssrc >>> 0, off);
+        body.writeUInt8(fracLost & 0xff, off + 4);
+        const cl24 = cumLost & 0xffffff;
+        body.writeUInt8((cl24 >>> 16) & 0xff, off + 5);
+        body.writeUInt8((cl24 >>> 8) & 0xff, off + 6);
+        body.writeUInt8(cl24 & 0xff, off + 7);
+        body.writeUInt32BE(extMax, off + 8);
+        body.writeUInt32BE(Math.floor(st.jitter) >>> 0, off + 12);
+        body.writeUInt32BE(lsr >>> 0, off + 16);
+        body.writeUInt32BE(dlsr >>> 0, off + 20);
+      }
+
+      const wire = this.sealAes256GcmRtpSize(aad, body);
+      this.udpSocket.send(wire, this.remoteUdpPort, this.remoteUdpIp);
+      this.txRtcpRr += 1;
+    } catch {}
+  }
+
+  sendPli(mediaSsrc) {
+    if (
+      !mediaSsrc ||
+      this.isClosed ||
+      !this.udpSocket ||
+      !this.remoteUdpIp ||
+      !this.remoteUdpPort ||
+      this.transportMode !== "aead_aes256_gcm_rtpsize" ||
+      !this.secretKey
+    ) {
+      return;
+    }
+    const now = Date.now();
+    if (now - this.lastPliSentAt < 5000) return;
+    this.lastPliSentAt = now;
+
+    try {
+      const aad = Buffer.alloc(8);
+      aad.writeUInt8((2 << 6) | 1, 0);
+      aad.writeUInt8(206, 1);
+      aad.writeUInt16BE(2, 2);
+      aad.writeUInt32BE(this.localSsrc >>> 0, 4);
+
+      const body = Buffer.alloc(4);
+      body.writeUInt32BE(mediaSsrc >>> 0, 0);
+
+      const wire = this.sealAes256GcmRtpSize(aad, body);
+      this.udpSocket.send(wire, this.remoteUdpPort, this.remoteUdpIp);
+    } catch {}
+  }
+
+  startMediaLoops() {
     if (this.udpKeepaliveTimer) clearInterval(this.udpKeepaliveTimer);
+    if (this.rtcpTimer) clearInterval(this.rtcpTimer);
+    if (this.statsLogTimer) clearInterval(this.statsLogTimer);
     if (!this.udpSocket || !this.remoteUdpIp || !this.remoteUdpPort) return;
 
-    this.udpKeepaliveTimer = setInterval(() => {
+    const sendUdpPing = () => {
       if (this.isClosed || !this.udpSocket || !this.remoteUdpIp || !this.remoteUdpPort) return;
       try {
+        const seq = this.udpKeepaliveSeq >>> 0;
+        this.udpKeepaliveSeq += 1;
+        this.lastUdpPingSentAt.set(seq, Date.now());
+        if (this.lastUdpPingSentAt.size > 20) {
+          const oldestKey = this.lastUdpPingSentAt.keys().next().value;
+          this.lastUdpPingSentAt.delete(oldestKey);
+        }
         const ping = Buffer.alloc(8);
         ping.writeUInt32BE(0x1337cafe, 0);
-        ping.writeUInt32BE(this.udpKeepaliveSeq >>> 0, 4);
-        this.udpKeepaliveSeq += 1;
+        ping.writeUInt32BE(seq, 4);
         this.udpSocket.send(ping, this.remoteUdpPort, this.remoteUdpIp);
       } catch {}
-    }, 15000);
+    };
+
+    sendUdpPing();
+    this.udpKeepaliveTimer = setInterval(sendUdpPing, 5000);
+
+    this.rtcpTimer = setInterval(() => {
+      this.sendRtcpReceiverReport();
+      if (this.streamerVideoSsrc && this.rxVideoPackets === 0) {
+        this.sendPli(this.streamerVideoSsrc);
+      }
+    }, 5000);
+
+    this.statsLogTimer = setInterval(() => {
+      if (this.isClosed || !this.isReady) return;
+      const vid = this.intervalVideoPackets;
+      const aud = this.intervalAudioPackets;
+      const kb = (this.intervalBytes / 1024).toFixed(1);
+      this.intervalVideoPackets = 0;
+      this.intervalAudioPackets = 0;
+      this.intervalBytes = 0;
+
+      this.logger(
+        `[MEDIA STATS] ${this.streamKey} | 60s RX: video=${vid} pkts, audio=${aud} pkts (${kb} KB) | Total: video=${this.rxVideoPackets}, audio=${this.rxAudioPackets}, dave0xFAFA=${this.rxDaveMarkers}, RTCP-SR=${this.rxRtcpSr}, RTCP-RR=${this.txRtcpRr}, decryptErr=${this.decryptErrors}, RTT=${this.lastUdpRttMs ?? "?"}ms`
+      );
+    }, 60000);
   }
 
   initDaveSession(version, allowReinit = false) {
     if (!daveyModule?.DAVESession || !version) return;
     try {
       this.daveVersion = version;
-      let groupId = this.channelId;
-      if (this.rtcServerId && /^\d+$/.test(String(this.rtcServerId))) {
+      let groupId = this.rtcChannelId || this.channelId;
+      if (!this.rtcChannelId && this.rtcServerId && /^\d+$/.test(String(this.rtcServerId))) {
         groupId = (BigInt(this.rtcServerId) - 1n).toString();
       }
 
@@ -320,7 +681,9 @@ export class StreamWatchSession {
 
       const keyPkg = this.daveSession.getSerializedKeyPackage();
       this.sendBinary(VoiceOpCodes.MLS_KEY_PACKAGE, keyPkg);
-      this.logger(`Viewer DAVE v${version} initialized (groupId: ${groupId}) & MLS key package sent.`);
+      this.logger(
+        `Viewer DAVE v${version} initialized (groupId: ${groupId}, source: ${this.rtcChannelId ? "rtc_channel_id" : "fallback"}) & MLS key package sent.`
+      );
     } catch (err) {
       this.logger(`Viewer DAVE init error: ${err.message}`);
     }
@@ -399,6 +762,7 @@ export class StreamWatchSession {
           op: VoiceOpCodes.RESUME,
           d: {
             server_id: this.rtcServerId,
+            ...(this.rtcChannelId ? { channel_id: this.rtcChannelId } : {}),
             session_id: this.sessionId,
             token: this.token,
             seq_ack: this.lastSeq,
@@ -414,17 +778,11 @@ export class StreamWatchSession {
         op: VoiceOpCodes.IDENTIFY,
         d: {
           server_id: this.rtcServerId,
+          ...(this.rtcChannelId ? { channel_id: this.rtcChannelId } : {}),
           user_id: this.userId,
           session_id: this.sessionId,
           token: this.token,
           video: true,
-          streams: [
-            {
-              type: "video",
-              rid: "100",
-              quality: 100,
-            },
-          ],
           max_dave_protocol_version: maxDave,
         },
       });
@@ -437,13 +795,14 @@ export class StreamWatchSession {
         this.handshakeTimer = null;
       }
       this.sendMediaSinkWants();
-      this.startUdpKeepalive();
+      this.startMediaLoops();
       this.logger(`Viewer RTC RESUMED seamlessly for ${this.streamKey}!`);
       if (this.onReady) this.onReady(this.streamKey);
     } else if (op === VoiceOpCodes.HEARTBEAT_ACK) {
       this.lastHeartbeatAckAt = Date.now();
       this.missedAcks = 0;
     } else if (op === VoiceOpCodes.READY) {
+      this.localSsrc = Number(d?.ssrc || 0) >>> 0;
       const preferredModes = ["aead_aes256_gcm_rtpsize", "aead_xchacha20_poly1305_rtpsize"];
       const chosenMode =
         preferredModes.find((m) => d.modes?.includes(m)) ||
@@ -470,6 +829,7 @@ export class StreamWatchSession {
             } catch {}
           }
           this.udpSocket = disc.socket;
+          this.attachUdpMediaHandler(disc.socket);
           externalIp = disc.externalIp;
           externalPort = disc.externalPort;
           this.logger(`Viewer UDP IP Discovery OK: ${externalIp}:${externalPort} -> SELECT_PROTOCOL (${chosenMode})`);
@@ -489,6 +849,9 @@ export class StreamWatchSession {
             port: externalPort,
             mode: chosenMode,
           },
+          codecs: VIEWER_CODECS,
+          rtc_connection_id: this.rtcConnectionId,
+          experiments: Array.isArray(d.experiments) && d.experiments.length > 0 ? d.experiments : ["fixed_keyframe_interval"],
         },
       });
     } else if (op === VoiceOpCodes.SESSION_DESCRIPTION) {
@@ -499,16 +862,41 @@ export class StreamWatchSession {
         this.handshakeTimer = null;
       }
 
+      this.transportMode = d?.mode || null;
+      this.mediaSessionId = d?.media_session_id || null;
+      if (Array.isArray(d?.secret_key) && d.secret_key.length === 32) {
+        this.secretKey = Buffer.from(d.secret_key);
+      }
+
       this.sendMediaSinkWants();
-      this.startUdpKeepalive();
+      this.startMediaLoops();
 
       const daveVer = d?.dave_protocol_version || 0;
       if (daveVer > 0) {
         this.initDaveSession(daveVer, false);
       }
 
-      this.logger(`Viewer RTC SESSION_DESCRIPTION confirmed (DAVE v${daveVer}) + Media Sink Wants! Watching: ${this.streamKey}`);
+      this.logger(
+        `Viewer RTC SESSION_DESCRIPTION confirmed (mode: ${this.transportMode}, videoCodec: ${d?.video_codec || "none"}, DAVE v${daveVer})! Watching: ${this.streamKey}`
+      );
       if (this.onReady) this.onReady(this.streamKey);
+    } else if (op === VoiceOpCodes.SPEAKING) {
+      if (d?.user_id && String(d.user_id) === this.streamerId && d?.ssrc) {
+        this.streamerAudioSsrc = Number(d.ssrc) >>> 0;
+      }
+    } else if (op === VoiceOpCodes.VIDEO) {
+      if (d?.user_id && (!this.streamerId || String(d.user_id) === this.streamerId)) {
+        const videoSsrc =
+          Number(d.video_ssrc || d.streams?.find((s) => s.active !== false)?.ssrc || d.streams?.[0]?.ssrc || 0) >>> 0;
+        const rtxSsrc = Number(d.rtx_ssrc || d.streams?.[0]?.rtx_ssrc || 0) >>> 0;
+        if (videoSsrc > 0 && videoSsrc !== this.streamerVideoSsrc) {
+          this.streamerVideoSsrc = videoSsrc;
+          this.streamerRtxSsrc = rtxSsrc || null;
+          this.logger(`Viewer received op 12 VIDEO from streamer (videoSsrc=${videoSsrc}, rtxSsrc=${rtxSsrc || "none"}). Sending Sink Wants + PLI...`);
+          this.sendMediaSinkWants();
+          this.sendPli(videoSsrc);
+        }
+      }
     } else if (op === VoiceOpCodes.CLIENTS_CONNECT && Array.isArray(d?.user_ids)) {
       for (const uid of d.user_ids) {
         this.recognizedUserIds.add(String(uid));
@@ -605,9 +993,18 @@ export class StreamWatchSession {
   cleanupMedia() {
     this.isReady = false;
     this.daveSession = null;
+    this.secretKey = null;
     if (this.udpKeepaliveTimer) {
       clearInterval(this.udpKeepaliveTimer);
       this.udpKeepaliveTimer = null;
+    }
+    if (this.rtcpTimer) {
+      clearInterval(this.rtcpTimer);
+      this.rtcpTimer = null;
+    }
+    if (this.statsLogTimer) {
+      clearInterval(this.statsLogTimer);
+      this.statsLogTimer = null;
     }
     if (this.udpSocket) {
       try {
@@ -617,6 +1014,9 @@ export class StreamWatchSession {
     }
     this.remoteUdpIp = null;
     this.remoteUdpPort = null;
+    this.ssrcStats.clear();
+    this.lastSrBySsrc.clear();
+    this.lastUdpPingSentAt.clear();
   }
 
   stop() {
@@ -685,15 +1085,18 @@ export class WatcherManager {
           this.sessionId = packet.d.session_id;
         }
       } else if (packet.t === "STREAM_CREATE") {
-        const { stream_key, rtc_server_id } = packet.d || {};
+        const { stream_key, rtc_server_id, rtc_channel_id } = packet.d || {};
         if (!stream_key) return;
-        this.log(`Received Discord STREAM_CREATE for ${stream_key}`);
+        this.log(
+          `Received Discord STREAM_CREATE for ${stream_key} (rtc_server_id=${rtc_server_id || "?"}, rtc_channel_id=${rtc_channel_id || "?"})`
+        );
         const entry = this.pendingData.get(stream_key) || {};
         if (rtc_server_id) entry.rtcServerId = rtc_server_id;
+        if (rtc_channel_id) entry.rtcChannelId = rtc_channel_id;
         this.pendingData.set(stream_key, entry);
         this.checkAndConnectSession(stream_key);
       } else if (packet.t === "STREAM_SERVER_UPDATE") {
-        const { stream_key, endpoint, token, rtc_server_id } = packet.d || {};
+        const { stream_key, endpoint, token, rtc_server_id, rtc_channel_id } = packet.d || {};
         if (!stream_key) return;
         this.log(`Received Discord STREAM_SERVER_UPDATE for ${stream_key} (endpoint: ${endpoint})`);
 
@@ -708,6 +1111,7 @@ export class WatcherManager {
         entry.endpoint = endpoint;
         entry.token = token;
         if (rtc_server_id) entry.rtcServerId = rtc_server_id;
+        if (rtc_channel_id) entry.rtcChannelId = rtc_channel_id;
         this.pendingData.set(stream_key, entry);
         this.checkAndConnectSession(stream_key);
       } else if (packet.t === "STREAM_DELETE") {
@@ -728,7 +1132,11 @@ export class WatcherManager {
       try {
         this.streamer.leaveVoice();
       } catch {}
-      await this.streamer.joinVoice(this.guildId, this.channelId);
+      await withTimeout(
+        this.streamer.joinVoice(this.guildId, this.channelId),
+        25000,
+        "Viewer joinVoice timed out after 25s"
+      );
       this.sessionId = this.streamer.voiceConnection?.session_id || this.sessionId;
       this.blockedUntil.clear();
       this.dashboard?.setViewerStatus("In channel");
@@ -768,13 +1176,8 @@ export class WatcherManager {
   checkAndConnectSession(streamKey) {
     if (!this.isRunning) return;
     const data = this.pendingData.get(streamKey);
-    if (!data || !data.endpoint || !data.token) return;
+    if (!data || !data.endpoint || !data.token || !data.rtcServerId) return;
     if (this.activeSessions.has(streamKey)) return;
-
-    const rtcServerId =
-      data.rtcServerId ||
-      this.streamer.voiceConnection?.streamConnection?.serverId ||
-      this.guildId;
 
     const sessionId =
       this.sessionId ||
@@ -793,10 +1196,11 @@ export class WatcherManager {
     const session = new StreamWatchSession({
       streamKey,
       channelId: this.channelId,
+      rtcChannelId: data.rtcChannelId || null,
       streamerId,
       endpoint: data.endpoint,
       token: data.token,
-      rtcServerId,
+      rtcServerId: data.rtcServerId,
       userId: this.client.user.id,
       sessionId,
       userAgent: this.userAgent || this.client.options?.http?.headers?.["User-Agent"] || null,
@@ -804,7 +1208,7 @@ export class WatcherManager {
       onReady: (key) => {
         this.failureCounts.set(key, 0);
         this.blockedUntil.delete(key);
-        this.log(`Actively WATCHING stream of ${key}! (UDP + DAVE + Sink Wants verified)`);
+        this.log(`Actively WATCHING stream of ${key}! (UDP + Codecs + RTCP + DAVE + Sink Wants verified)`);
         this.updateDashboardStatus();
       },
       onClose: (key, closeCode) => {
@@ -957,6 +1361,23 @@ export class WatcherManager {
 
   getWatchingCount() {
     return Array.from(this.activeSessions.values()).filter((s) => s.isReady).length;
+  }
+
+  getTelemetrySummary() {
+    let videoPackets = 0;
+    let audioPackets = 0;
+    let rtcpRr = 0;
+    for (const session of this.activeSessions.values()) {
+      videoPackets += session.rxVideoPackets;
+      audioPackets += session.rxAudioPackets;
+      rtcpRr += session.txRtcpRr;
+    }
+    return {
+      watching: this.getWatchingCount(),
+      videoPackets,
+      audioPackets,
+      rtcpRr,
+    };
   }
 
   stop() {
