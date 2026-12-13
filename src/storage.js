@@ -7,14 +7,31 @@ const STATS_FILE = path.join(DATA_DIR, "stats.json");
 const STATS_BACKUP_FILE = path.join(DATA_DIR, "stats.json.bak");
 const STATS_TMP_FILE = path.join(DATA_DIR, "stats.json.tmp");
 
+function normalizeStatsShape(parsed) {
+  if (!parsed || typeof parsed !== "object" || !parsed.streamers || typeof parsed.streamers !== "object") {
+    return null;
+  }
+  const schedule =
+    parsed.schedule && typeof parsed.schedule === "object"
+      ? {
+          nextDailyRestAt:
+            typeof parsed.schedule.nextDailyRestAt === "number" && Number.isFinite(parsed.schedule.nextDailyRestAt)
+              ? parsed.schedule.nextDailyRestAt
+              : null,
+        }
+      : { nextDailyRestAt: null };
+
+  return {
+    streamers: parsed.streamers,
+    schedule,
+    lastUpdated: parsed.lastUpdated || null,
+  };
+}
+
 function readValidStatsFile(filePath) {
   if (!fs.existsSync(filePath)) return null;
   const raw = fs.readFileSync(filePath, "utf-8");
-  const parsed = JSON.parse(raw);
-  if (parsed && parsed.streamers && typeof parsed.streamers === "object") {
-    return parsed;
-  }
-  return null;
+  return normalizeStatsShape(JSON.parse(raw));
 }
 
 export function loadStats() {
@@ -43,7 +60,7 @@ export function loadStats() {
     console.warn(`[STORAGE] Unable to initialize data directory: ${err.message}`);
   }
 
-  return { streamers: {} };
+  return { streamers: {}, schedule: { nextDailyRestAt: null } };
 }
 
 export function saveStats(statsData) {
@@ -55,6 +72,9 @@ export function saveStats(statsData) {
     const payload = JSON.stringify(
       {
         streamers: statsData?.streamers || {},
+        schedule: {
+          nextDailyRestAt: statsData?.schedule?.nextDailyRestAt ?? null,
+        },
         lastUpdated: new Date().toISOString(),
       },
       null,
