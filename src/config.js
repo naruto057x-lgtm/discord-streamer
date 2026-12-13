@@ -1,3 +1,4 @@
+javascript
 import dotenv from "dotenv";
 import chalk from "chalk";
 import ora from "ora";
@@ -62,7 +63,7 @@ export async function loadConfig() {
     process.exit(1);
   }
 
-  const parsedFps = clampInt(FPS, 10, 5, 60);
+  const parsedFps = clampInt(FPS, 15, 5, 60);
   const parsedBitrate = clampInt(BITRATE_KBPS, 150, 100, 4000);
 
   const spinner = ora("Loading environment configuration...").start();
