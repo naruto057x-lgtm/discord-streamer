@@ -19,8 +19,10 @@ export async function ensureDummyMedia() {
     fs.mkdirSync(assetsDir, { recursive: true });
   }
 
+  const rawFps = Number.parseInt(process.env.FPS || "15", 10);
+  const targetFps = Number.isNaN(rawFps) ? 15 : Math.min(60, Math.max(5, rawFps));
   const durationSeconds = Math.max(60, Number.parseInt(process.env.DUMMY_MEDIA_SECONDS || "600", 10) || 600);
-  const outputPath = path.join(assetsDir, "dummy_stream_10m.mp4");
+  const outputPath = path.join(assetsDir, `dummy_stream_${targetFps}fps_${durationSeconds}s.mp4`);
 
   if (fs.existsSync(outputPath)) {
     const stat = fs.statSync(outputPath);
@@ -29,22 +31,27 @@ export async function ensureDummyMedia() {
     }
   }
 
-  console.log(`[MEDIA] Generating ${durationSeconds}s synthetic test video with silent audio...`);
+  console.log(
+    `[MEDIA] Generating ${durationSeconds}s synthetic test video (${targetFps} FPS, 1.0s IDR GOP, low-level stereo audio)...`
+  );
 
   const ffmpegArgs = [
     "-y",
     "-f", "lavfi",
-    "-i", "testsrc=size=480x270:rate=10",
+    "-i", `testsrc=size=480x270:rate=${targetFps}`,
     "-f", "lavfi",
-    "-i", "anullsrc=channel_layout=stereo:sample_rate=48000",
+    "-i", "sine=frequency=220:sample_rate=48000",
+    "-af", "volume=0.002,aformat=channel_layouts=stereo",
     "-c:v", "libx264",
     "-pix_fmt", "yuv420p",
     "-preset", "ultrafast",
     "-tune", "zerolatency",
-    "-g", "20",
-    "-keyint_min", "20",
+    "-g", String(targetFps),
+    "-keyint_min", String(targetFps),
+    "-sc_threshold", "0",
     "-b:v", "120k",
     "-c:a", "aac",
+    "-ac", "2",
     "-b:a", "32k",
     "-t", String(durationSeconds),
     outputPath,
@@ -53,6 +60,13 @@ export async function ensureDummyMedia() {
   const res = spawnSync("ffmpeg", ffmpegArgs, { stdio: "inherit" });
   if (res.error || res.status !== 0) {
     throw new Error(`FFmpeg failed to generate dummy media: ${res.error?.message || "exit code " + res.status}`);
+  }
+
+  const previewPath = path.join(assetsDir, "preview.jpg");
+  if (fs.existsSync(previewPath)) {
+    try {
+      fs.unlinkSync(previewPath);
+    } catch {}
   }
 
   console.log(`[MEDIA] Dummy stream ready at: ${outputPath}`);
@@ -69,10 +83,10 @@ export async function ensureStreamPreviewImage(videoPath) {
     }
 
     const previewPath = path.join(assetsDir, "preview.jpg");
-    const sourceVideo = videoPath || path.join(assetsDir, "dummy_stream_10m.mp4");
+    const sourceVideo = videoPath;
 
     if (!fs.existsSync(previewPath) || fs.statSync(previewPath).size < 500) {
-      if (!fs.existsSync(sourceVideo)) {
+      if (!sourceVideo || !fs.existsSync(sourceVideo)) {
         return null;
       }
 
