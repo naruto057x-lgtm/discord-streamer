@@ -76,8 +76,18 @@ async function main() {
             })
             .join(" | ");
 
+          const mediaStats = engine.viewerManager?.getTelemetrySummary?.() || {
+            videoPackets: 0,
+            audioPackets: 0,
+            rtcpRr: 0,
+          };
+
+          const heapMb = (process.memoryUsage().heapUsed / 1024 / 1024).toFixed(1);
+
           console.log(
-            chalk.magenta(`[STATUS UPDATE] ${summaryLine} | Viewer: ${dashboard.viewerStatus}`)
+            chalk.magenta(
+              `[STATUS UPDATE] ${summaryLine} | Viewer: ${dashboard.viewerStatus} (RX vid=${mediaStats.videoPackets}, aud=${mediaStats.audioPackets}, RR=${mediaStats.rtcpRr}) | Heap: ${heapMb}MB`
+            )
           );
         }
       }
