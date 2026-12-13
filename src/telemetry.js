@@ -24,19 +24,27 @@ async function getHttpFetch() {
   return cachedImpitClient ? (url, init) => cachedImpitClient.fetch(url, init) : globalThis.fetch;
 }
 
-async function fetchWithTimeout(url, init, timeoutMs = 10000) {
+async function fetchWithTimeout(url, init = {}, timeoutMs = 10000) {
   const httpFetch = await getHttpFetch();
-  let timer = null;
+  const controller = new AbortController();
+  const timer = setTimeout(() => {
+    controller.abort(new Error(`HTTP timeout after ${timeoutMs}ms`));
+  }, timeoutMs);
+  if (typeof timer.unref === "function") timer.unref();
+
   try {
-    return await Promise.race([
-      httpFetch(url, init),
-      new Promise((_, reject) => {
-        timer = setTimeout(() => reject(new Error(`HTTP timeout after ${timeoutMs}ms`)), timeoutMs);
-      }),
-    ]);
+    return await httpFetch(url, { ...init, signal: controller.signal });
   } finally {
-    if (timer) clearTimeout(timer);
+    clearTimeout(timer);
   }
+}
+
+async function drainBodyQuietly(res) {
+  try {
+    if (res?.body && typeof res.body.cancel === "function") {
+      await res.body.cancel();
+    }
+  } catch {}
 }
 
 export async function fetchLiveDiscordBuildNumber() {
@@ -72,7 +80,10 @@ export async function fetchLiveDiscordBuildNumber() {
             { headers: { "user-agent": DESKTOP_USER_AGENT } },
             6000
           );
-          if (!jsRes.ok) continue;
+          if (!jsRes.ok) {
+            await drainBodyQuietly(jsRes);
+            continue;
+          }
           const body = await jsRes.text();
           const match =
             body.match(/["']buildNumber["']\s*,\s*["'](\d{6,7})["']/) ||
@@ -83,6 +94,8 @@ export async function fetchLiveDiscordBuildNumber() {
           }
         } catch {}
       }
+    } else {
+      await drainBodyQuietly(res);
     }
   } catch {}
 
@@ -149,6 +162,79 @@ export function buildDiscordClientIdentity(client, overrideBuildNumber = null) {
   };
 }
 
+export async function fetchUserConsents({ token, client }) {
+  if (!token) return null;
+  try {
+    const { userAgent, superProperties } = buildDiscordClientIdentity(client);
+    const res = await fetchWithTimeout(
+      "https://discord.com/api/v9/users/@me/consent",
+      {
+        headers: {
+          authorization: token.trim(),
+          origin: "https://discord.com",
+          referer: "https://discord.com/channels/@me",
+          "user-agent": userAgent,
+          "x-super-properties": superProperties,
+        },
+      },
+      10000
+    );
+
+    if (!res.ok) {
+      await drainBodyQuietly(res);
+      return { ok: false, status: res.status };
+    }
+
+    const data = await res.json();
+    return {
+      ok: true,
+      status: res.status,
+      personalization: data?.personalization?.consented ?? null,
+      usageStatistics: data?.usage_statistics?.consented ?? null,
+      raw: data,
+    };
+  } catch (err) {
+    return { ok: false, error: err.message };
+  }
+}
+
+export async function fetchUserBadgesSummary({ token, client, userId }) {
+  if (!token) return null;
+  const { userAgent, superProperties } = buildDiscordClientIdentity(client);
+  const endpoints = [
+    "https://discord.com/api/v9/users/@me/badges",
+    ...(userId ? [`https://discord.com/api/v9/users/${userId}/badges`] : []),
+  ];
+
+  for (const url of endpoints) {
+    try {
+      const res = await fetchWithTimeout(
+        url,
+        {
+          headers: {
+            authorization: token.trim(),
+            origin: "https://discord.com",
+            referer: "https://discord.com/channels/@me",
+            "user-agent": userAgent,
+            "x-super-properties": superProperties,
+          },
+        },
+        10000
+      );
+
+      if (!res.ok) {
+        await drainBodyQuietly(res);
+        continue;
+      }
+
+      const data = await res.json();
+      return { ok: true, url, data };
+    } catch {}
+  }
+
+  return null;
+}
+
 export async function uploadStreamPreview({ token, client, streamKey, thumbnailDataUrl }) {
   if (!token || !streamKey || !thumbnailDataUrl) return false;
   if (!/^[a-zA-Z0-9:_-]+$/.test(streamKey)) return false;
@@ -172,7 +258,9 @@ export async function uploadStreamPreview({ token, client, streamKey, thumbnailD
       10000
     );
 
-    return res.ok;
+    const ok = res.ok;
+    await drainBodyQuietly(res);
+    return ok;
   } catch {
     return false;
   }
@@ -200,6 +288,7 @@ export class TelemetryService {
     this.heartbeatInFlight = false;
     this.isActive = false;
     this.isDestroyed = false;
+    this.activeMetadata = {};
 
     this.heartbeatSessionId = crypto.randomUUID();
     this.launchSignature = crypto.randomUUID();
@@ -249,6 +338,7 @@ export class TelemetryService {
         return false;
       }
 
+      await drainBodyQuietly(res);
       this.logger?.(`[TELEMETRY] Failed to get analytics_token (HTTP ${res.status}).`, "warn");
       return false;
     } catch (err) {
@@ -307,11 +397,15 @@ export class TelemetryService {
         10000
       );
 
-      if (res.status === 204 || res.ok) {
+      const status = res.status;
+      const ok = status === 204 || res.ok;
+      await drainBodyQuietly(res);
+
+      if (ok) {
         if (!this.loggedFirstScienceSuccess) {
           this.loggedFirstScienceSuccess = true;
           this.logger?.(
-            `[TELEMETRY] Discord accepted /api/v9/science (HTTP ${res.status}) for ${this.user?.username || "streamer"}.`,
+            `[TELEMETRY] Discord accepted /api/v9/science (HTTP ${status}) for ${this.user?.username || "streamer"}.`,
             "success"
           );
         }
@@ -319,11 +413,11 @@ export class TelemetryService {
       }
 
       this.logger?.(
-        `[TELEMETRY] /api/v9/science rejected (HTTP ${res.status}) for ${this.user?.username || "streamer"}.`,
+        `[TELEMETRY] /api/v9/science rejected (HTTP ${status}) for ${this.user?.username || "streamer"}.`,
         "warn"
       );
 
-      if (res.status === 401 || res.status === 403) {
+      if (status === 401 || status === 403) {
         this.analyticsToken = null;
       }
 
@@ -334,7 +428,7 @@ export class TelemetryService {
     }
   }
 
-  async onStreamStarted(guildId, channelId) {
+  async onStreamStarted(guildId, channelId, metadata = {}) {
     if (this.isDestroyed) return;
 
     if (this.heartbeatTimer) {
@@ -345,8 +439,12 @@ export class TelemetryService {
     const now = Date.now();
     this.streamStartTime = now;
     this.lastHeartbeatTime = now;
-    this.heartbeatSessionId = crypto.randomUUID();
     this.isActive = true;
+    this.activeMetadata = {
+      ...(metadata.streamKey ? { stream_key: metadata.streamKey } : {}),
+      ...(metadata.mediaSessionId ? { media_session_id: metadata.mediaSessionId } : {}),
+      ...(metadata.rtcConnectionId ? { rtc_connection_id: metadata.rtcConnectionId } : {}),
+    };
 
     await this.postScienceEvents([
       {
@@ -355,6 +453,7 @@ export class TelemetryService {
           guild_id: guildId,
           channel_id: channelId,
           channel_type: 2,
+          ...this.activeMetadata,
         },
       },
       {
@@ -363,6 +462,7 @@ export class TelemetryService {
           guild_id: guildId,
           channel_id: channelId,
           channel_type: 2,
+          ...this.activeMetadata,
         },
       },
     ]);
@@ -390,6 +490,7 @@ export class TelemetryService {
               channel_type: 2,
               duration_tracked_ms: trackedMs,
               total_duration_ms: totalDurationMs,
+              ...this.activeMetadata,
             },
           },
         ]);
@@ -410,9 +511,11 @@ export class TelemetryService {
     }
 
     const durationMs = this.streamStartTime ? Math.max(0, Date.now() - this.streamStartTime) : 0;
+    const meta = this.activeMetadata || {};
     this.isActive = false;
     this.streamStartTime = null;
     this.lastHeartbeatTime = null;
+    this.activeMetadata = {};
 
     await this.postScienceEvents([
       {
@@ -422,6 +525,7 @@ export class TelemetryService {
           channel_id: channelId,
           channel_type: 2,
           duration_ms: durationMs,
+          ...meta,
         },
       },
     ]);
